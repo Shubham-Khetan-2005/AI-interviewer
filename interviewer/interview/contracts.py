@@ -93,7 +93,9 @@ class QuestionContext:
     code_chunks: list[CodeChunk]
     evidence: list[Evidence]
     asked_questions: tuple[str, ...]
+    last_question: str | None = None
     last_answer: str | None = None
+    last_follow_up_hint: str | None = None
     is_follow_up: bool = False
     project_overview: str | None = None
     project_build_status: str | None = None
@@ -139,6 +141,7 @@ class AnswerEvaluation:
     unclear_notes: list[NoteItem] = field(default_factory=list)
     claims: tuple[dict, ...] = ()
     used_fallback: bool = False
+    raw_model_output: str | None = None
 
 
 class QuestionGenerator(Protocol):

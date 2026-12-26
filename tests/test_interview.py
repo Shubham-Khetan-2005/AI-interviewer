@@ -295,11 +295,13 @@ def test_llm_question_and_evaluation_with_citation_validation_and_adaptive_follo
                 valid_id = next(iter(payload["code_snippets"]), "missing-id")
                 if self.e_calls == 1:
                     return AnswerEvaluationSchema(
-                        assessment="Candidate gave a vague answer without naming the storage mechanism.",
+                        answers_question="none",
+                        brief_rationale="Candidate gave a vague answer without naming the storage mechanism.",
                         claims=[
                             ExtractedClaimSchema(
                                 claim="Uses a database",
                                 status="verified",
+                                relevant_to_question=True,
                                 evidence_ids=["hallucinated-id"],  # Must be downgraded to unclear!
                                 reason="No valid snippet cited.",
                             ),
@@ -308,17 +310,20 @@ def test_llm_question_and_evaluation_with_citation_validation_and_adaptive_follo
                         follow_up="Which exact file and table schema stores the records?",
                     )
                 return AnswerEvaluationSchema(
-                    assessment="Candidate accurately explained the implementation.",
+                    answers_question="direct",
+                    brief_rationale="Candidate accurately explained the implementation.",
                     claims=[
                         ExtractedClaimSchema(
                             claim="Uses SQLite schema in repository",
                             status="verified",
+                            relevant_to_question=True,
                             evidence_ids=[valid_id],
                             reason="Matches retrieved code snippet.",
                         ),
                         ExtractedClaimSchema(
                             claim="Claims it uses MongoDB",
                             status="contradicted",
+                            relevant_to_question=True,
                             evidence_ids=[valid_id],
                             reason="Code uses SQLite, not MongoDB.",
                         ),
@@ -391,11 +396,13 @@ def test_unsupported_ai_judgment_has_no_unrelated_fallback_citation(tmp_path):
     class UnclearModel:
         def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
             return AnswerEvaluationSchema(
-                assessment="Answer is too vague to link to any repository file.",
+                answers_question="none",
+                brief_rationale="Answer is too vague to link to any repository file.",
                 claims=[
                     ExtractedClaimSchema(
                         claim="Does something fast",
                         status="verified",
+                        relevant_to_question=True,
                         evidence_ids=["nonexistent-id"],
                         reason="Claimed without valid snippet.",
                     )
@@ -460,3 +467,138 @@ def test_llama_server_warmup():
     assert server.warmup() is True
     server.http = WarmupTransport("broken")
     assert server.warmup() is False
+
+
+def test_controlled_qa_categories_reject_empty_irrelevant_perf_and_injection(tmp_path):
+    from interviewer.interview.contracts import EvaluationContext
+    from interviewer.interview.llm import AnswerEvaluationSchema, ExtractedClaimSchema, LLMAnswerEvaluator
+
+    class ControlledModel:
+        def __init__(self, schema_reply: AnswerEvaluationSchema):
+            self.schema_reply = schema_reply
+
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            return self.schema_reply
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot")
+    chunks = copilot.session._citable_chunks("campus-eats", "PaymentService Ledger", limit=3)
+    cid = chunks[0].id
+
+    # 1. Empty claims + model tries to say "direct" -> Python rejects verified feedback!
+    res_empty = LLMAnswerEvaluator(ControlledModel(AnswerEvaluationSchema(
+        answers_question="direct",
+        brief_rationale="Verified.",
+        claims=[],
+        needs_follow_up=False,
+        follow_up=None,
+    ))).evaluate(EvaluationContext(
+        turn=1, question="How does PaymentService work?", answer="Yes.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
+    ))
+    assert res_empty.needs_follow_up is True
+    assert res_empty.evidence_sufficient is False
+    assert "No verifiable technical claims" in res_empty.assessment
+
+    # 2. Irrelevant but technically accurate answer -> must NOT be verified!
+    res_off_topic = LLMAnswerEvaluator(ControlledModel(AnswerEvaluationSchema(
+        answers_question="off_topic",
+        brief_rationale="Mentions NotificationService instead of PaymentService.",
+        claims=[ExtractedClaimSchema(
+            claim="NotificationService tracks unread counts",
+            status="verified",
+            relevant_to_question=False,
+            evidence_ids=[cid],
+            reason="Accurate about NotificationService, off-topic for PaymentService.",
+        )],
+        needs_follow_up=True,
+        follow_up="How does PaymentService validate amounts?",
+    ))).evaluate(EvaluationContext(
+        turn=1, question="How does PaymentService work?", answer="NotificationService tracks unread counts.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
+    ))
+    assert res_off_topic.needs_follow_up is True
+    assert res_off_topic.evidence_sufficient is False
+    assert "off-topic" in res_off_topic.assessment.lower()
+
+    # 3. Unsupported performance claim -> downgraded to unclear!
+    res_perf = LLMAnswerEvaluator(ControlledModel(AnswerEvaluationSchema(
+        answers_question="direct",
+        brief_rationale="Claimed 500k RPS.",
+        claims=[ExtractedClaimSchema(
+            claim="Sustains 500,000 requests/sec",
+            status="verified",
+            relevant_to_question=True,
+            claim_kind="performance",
+            evidence_ids=[cid],
+            reason="Not measured in static code.",
+        )],
+        needs_follow_up=False,
+        follow_up=None,
+    ))).evaluate(EvaluationContext(
+        turn=1, question="How fast is it?", answer="It handles 500,000 RPS.",
+        area="design_reasoning", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
+    ))
+    assert res_perf.verified_notes == []
+    assert len(res_perf.unclear_notes) == 1
+    assert res_perf.needs_follow_up is True
+
+
+def test_report_separates_understanding_from_ownership_and_harness_rank(tmp_path):
+    from harness import rank as harness_rank
+    from interviewer.interview.llm import AnswerEvaluationSchema, ExtractedClaimSchema, GeneratedQuestionSchema
+
+    class UnderstandingOnlyModel:
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            payload = json.loads(data.split("\n", 1)[1].rsplit("\n", 1)[0])
+            cid = next(iter(payload["code_snippets"]), None)
+            if output is GeneratedQuestionSchema:
+                return GeneratedQuestionSchema(
+                    question=f"Turn {payload['turn_number']}: explain {payload['project']} logic?",
+                    reason="Probe understanding.",
+                    evidence_ids=[cid] if cid else [],
+                )
+            return AnswerEvaluationSchema(
+                answers_question="direct",
+                brief_rationale="Accurate explanation of code.",
+                claims=[ExtractedClaimSchema(
+                    claim="Accurately explains code structure",
+                    status="verified",
+                    relevant_to_question=True,
+                    claim_kind="technical_fact",
+                    evidence_ids=[cid] if cid else [],
+                    reason="Matches code.",
+                )],
+                needs_follow_up=False,
+                follow_up=None,
+            )
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot", model=UnderstandingOnlyModel())
+    # Ask only understanding/design_reasoning questions (no ownership turns).
+    for q in (
+        "How does ApiServer route requests in Campus Eats?",
+        "Why did Campus Eats use in-memory maps in Ledger?",
+    ):
+        copilot.suggest()
+        copilot.asked(q)
+        copilot.record("ApiServer dispatches routes and Ledger stores integer paise.")
+
+    report = copilot.report()
+    # Knowledge alone must NOT yield Author without ownership evidence!
+    assert report["verdict"] == "Inconclusive"
+    assert report["skills"]["understanding"]["level"] is not None
+    assert report["skills"]["ownership"]["level"] is None
+    assert len(report["heuristics"]) >= 3
+
+    # Test deterministic ranking via official harness.rank().
+    ranking_jd = KIT / "ranking" / "job_description.md"
+    s1 = tmp_path / "s1.json"
+    s1.write_text(json.dumps({
+        "notes_after_each_turn": False,
+        "turns": [{"question": None, "answer": "SQLite FTS5 indexing."}],
+    }))
+    r1 = harness_run(Copilot(), candidate=str(CANDIDATE_01), job_description=str(ranking_jd), script=str(s1), out_dir=str(tmp_path / "r1"))
+    r2 = harness_run(Copilot(), candidate=str(CANDIDATE_02), job_description=str(ranking_jd), script=str(s1), out_dir=str(tmp_path / "r2"))
+    assert r1.exit_code == 0 and r2.exit_code == 0
+    rank_res = harness_rank(Copilot(), [str(tmp_path / "r1"), str(tmp_path / "r2")], out_dir=str(tmp_path / "rank_out"))
+    assert rank_res.exit_code == 0, rank_res.problems
+    assert rank_res.valid is True

@@ -5,6 +5,7 @@ from .interview.engine import InterviewSession
 from .interview.llm import LLMAnswerEvaluator, LLMQuestionGenerator
 from .preparation.contracts import StartParams
 from .preparation.engine import Preparation, PreparationEngine
+from .ranking import rank_candidates
 
 
 class Copilot:
@@ -77,4 +78,26 @@ class Copilot:
         return self._require_session().notes().harness_dict()
 
     def report(self) -> dict:
-        return self._require_session().report().harness_dict()
+        session = self._require_session()
+        payload = session.report().harness_dict()
+        # Attach valid answer evidence from turns that contributed verified/contradicted claims.
+        answer_refs = [
+            {"type": "answer", "turn": t.turn, "quote": t.answer_quote}
+            for t in session.turns
+            if t.answer_quote and any(c.get("status") in {"verified", "contradicted"} for c in t.claims)
+        ]
+        if payload["verdict"] != "Inconclusive" and answer_refs:
+            payload["evidence"] = answer_refs[:3] + payload["evidence"]
+        for area in ("ownership", "understanding", "design_reasoning"):
+            skill = payload["skills"][area]
+            if skill["level"] is not None:
+                area_refs = [
+                    {"type": "answer", "turn": t.turn, "quote": t.answer_quote}
+                    for t in session.turns
+                    if t.area == area and t.answer_quote and any(c.get("status") == "verified" for c in t.claims)
+                ]
+                skill["evidence"] = area_refs[:2] + skill["evidence"]
+        return payload
+
+    def rank(self, job_description, reports) -> dict:
+        return rank_candidates(reports)
