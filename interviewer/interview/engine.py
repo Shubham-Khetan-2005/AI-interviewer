@@ -182,6 +182,7 @@ class TurnRecord:
     raw_model_output: str | None = None
     retrieved_snippets: dict[str, dict] = field(default_factory=dict)
     retrieved_chunks: list[CodeChunk] = field(default_factory=list)
+    manual_evidence_locked: bool = False
     answer_quote: str | None = None
 
 
@@ -602,14 +603,17 @@ class InterviewSession:
         turn_record = self.turns[-1]
         turn_record.answer = candidate_answer
         repo = self._repo_for_project(turn_record.project)
-        chunks = self._citable_chunks(
-            repo,
-            f"{turn_record.question} {candidate_answer}",
-            limit=3,
-            prefer_unused=False,
-            seed_chunks=turn_record.retrieved_chunks,
-        )
-        turn_record.retrieved_chunks = chunks
+        if turn_record.manual_evidence_locked:
+            chunks = list(turn_record.retrieved_chunks)
+        else:
+            chunks = self._citable_chunks(
+                repo,
+                f"{turn_record.question} {candidate_answer}",
+                limit=3,
+                prefer_unused=False,
+                seed_chunks=turn_record.retrieved_chunks,
+            )
+            turn_record.retrieved_chunks = chunks
 
         prepared_repo = self.preparation.repositories.get(repo) if repo else None
         commit_context = tuple(

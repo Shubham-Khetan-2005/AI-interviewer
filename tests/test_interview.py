@@ -976,3 +976,49 @@ def test_two_stage_evaluator_extracts_and_judges(tmp_path):
     assert len(res.verified_notes) == 1
     assert "C1" in res.retrieved_snippets
     assert res.raw_model_output is not None and "stage1" in res.raw_model_output
+
+
+def test_manual_evidence_locked_is_not_replaced_and_bare_authorship_is_unclear(tmp_path):
+    from interviewer.interview.llm import AnswerEvaluationSchema, ExtractedClaimSchema, LLMAnswerEvaluator
+
+    class BareAuthorshipModel:
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            return AnswerEvaluationSchema(
+                claims=[ExtractedClaimSchema(
+                    claim="I wrote every line myself",
+                    evidence_id="C1",
+                    code_observation="PaymentService.java exists in repo.",
+                    relevant=True,
+                    kind="ownership",
+                    status="verified",
+                    level=2,
+                )],
+                answers_question="direct",
+                needs_follow_up=False,
+                follow_up="",
+                brief_rationale="Claimed authorship.",
+            )
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot", answer_evaluator=LLMAnswerEvaluator(BareAuthorshipModel()))
+    manual = [c for c in copilot.preparation.repositories["campus-eats"].chunks if "MenuItem.java" in c.citation.path][:1]
+    assert manual
+    copilot.suggest()
+    copilot.asked("How does PaymentService.pay work?")
+    copilot.session.turns[-1].retrieved_chunks = manual
+    copilot.session.turns[-1].manual_evidence_locked = True
+    copilot.record("I wrote every line myself.")
+    turn = copilot.session.turns[-1]
+    # Manual evidence was NOT replaced by PaymentService.java!
+    assert turn.retrieved_snippets["C1"]["path"] == manual[0].citation.path
+    # Bare authorship claim was downgraded to unclear!
+    assert turn.claims[0]["status"] == "unclear"
+
+
+def test_eval_compare_cases_resolve_real_manual_chunks(tmp_path):
+    from bench.eval_compare_t4 import CASES, _manual_chunks
+
+    for cand_id in sorted({c["candidate"] for c in CASES}):
+        cop = _start_copilot(tmp_path / cand_id, KIT / "candidates" / cand_id, "copilot")
+        for spec in [c for c in CASES if c["candidate"] == cand_id]:
+            chunks = _manual_chunks(cop.preparation, spec["repo"], spec["manual_paths"])
+            assert chunks, f"No manual chunks found for {spec['name']}"
