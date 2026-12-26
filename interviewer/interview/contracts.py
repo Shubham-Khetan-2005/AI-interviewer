@@ -100,6 +100,7 @@ class QuestionContext:
     open_claims: tuple[str, ...] = ()
     requirements: tuple[str, ...] = ()
     previous_turns: tuple[dict, ...] = ()
+    timeout_seconds: float | None = None
 
 
 @dataclass(frozen=True)

@@ -40,20 +40,26 @@ def download(url, path):
         temp.unlink(missing_ok=True)
 
 
-def stage(output, backend, smoke=False):
+def stage(output, backend, smoke=False, model_filter=None):
     output = output.resolve()
     runtime = output / "runtime"
     runtime.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=output) as tmp:
-        for filename in ARCHIVES[backend]:
-            archive = Path(tmp) / filename
-            download(f"{RELEASE}/{filename}", archive)
-            with tarfile.open(archive, "r:gz") as package:
-                package.extractall(runtime, filter="data")
     servers = list(runtime.rglob("llama-server"))
+    if not servers:
+        with TemporaryDirectory(dir=output) as tmp:
+            for filename in ARCHIVES[backend]:
+                archive = Path(tmp) / filename
+                download(f"{RELEASE}/{filename}", archive)
+                with tarfile.open(archive, "r:gz") as package:
+                    package.extractall(runtime, filter="data")
+        servers = list(runtime.rglob("llama-server"))
     if len(servers) != 1:
         raise RuntimeError("Expected exactly one llama-server inside the pinned distribution")
     model_specs = [SMOKE] if smoke else json.loads(Path(__file__).with_name("qwen-models.json").read_text())
+    if model_filter and not smoke:
+        model_specs = [m for m in model_specs if model_filter.casefold() in m["label"].casefold()]
+        if not model_specs:
+            raise RuntimeError(f"No model matched --model-filter={model_filter!r}")
     for model in model_specs:
         path = output / model["path"]
         if not path.is_file():
@@ -74,8 +80,9 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--backend", required=True, choices=sorted(ARCHIVES))
     parser.add_argument("--smoke", action="store_true", help="Use only the pinned 397 MB Qwen model")
+    parser.add_argument("--model-filter", default=None, help="Download only models whose label matches")
     args = parser.parse_args()
-    print(stage(args.output, args.backend, args.smoke))
+    print(stage(args.output, args.backend, args.smoke, args.model_filter))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ from typing import Protocol, TypeVar
 from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 Output = TypeVar("Output", bound=BaseModel)
 
@@ -26,6 +26,11 @@ class LocalModel(Protocol):
     def generate(self, instruction: str, data: str, output: type[Output]) -> Output: ...
 
 
+class _Warmup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ok: bool
+
+
 class RejectRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -40,6 +45,13 @@ class LlamaServer:
         self.max_tokens = max_tokens
         self.http = build_opener(ProxyHandler({}), RejectRedirects())
         self.lock = Lock()
+
+    def warmup(self, *, timeout: float = 10.0) -> bool:
+        try:
+            self.generate("Return {\"ok\": true}.", "warmup", _Warmup, timeout=timeout)
+            return True
+        except InferenceError:
+            return False
 
     def generate(self, instruction: str, data: str, output: type[Output], *, timeout: float | None = None) -> Output:
         result, _ = self.generate_measured(instruction, data, output, timeout=timeout)

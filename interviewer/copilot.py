@@ -48,6 +48,8 @@ class Copilot:
         })
         prepared = self.engine.prepare(params)
         self.preparation = prepared
+        if self.model is not None and hasattr(self.model, "warmup"):
+            self.model.warmup()
         self.session = InterviewSession(
             prepared,
             params.mode,

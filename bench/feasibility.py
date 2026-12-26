@@ -133,6 +133,7 @@ def benchmark(server: Path, model: Path, layers: int, repeats: int, log_path: Pa
             except BaseException:
                 stop_server(process)
                 raise
+        warmup_ok = client.warmup(timeout=timeout)
         try:
             results = []
             for case in CASES:
@@ -163,7 +164,7 @@ def benchmark(server: Path, model: Path, layers: int, repeats: int, log_path: Pa
                                 "expected": case.expected.model_dump(), "trials": trials,
                                 "reproducible": None not in hashes and len(set(hashes)) == 1,
                                 "raw_reproducible": None not in raw_hashes and len(raw_hashes) == 1})
-            startup_dict = asdict(startup)
+            startup_dict = {**asdict(startup), "warmup_ok": warmup_ok}
             report = {
                 "startup": startup_dict,
                 "summary": summarize_cases(startup_dict, results),

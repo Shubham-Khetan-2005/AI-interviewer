@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 import re
+from time import monotonic
 
 from ..preparation.contracts import Area, Evidence, Mode, TextRef, Topic
 from ..preparation.engine import Preparation, QUESTION_BUDGET
@@ -123,21 +124,22 @@ class DeterministicAnswerEvaluator:
                 "no technical claims were provided to evaluate."
             )
             unclear = [NoteItem(
-                text=f"Turn {context.turn} ({context.area}): candidate provided an empty answer.",
-                evidence=code_evidence,
+                text=f"Turn {context.turn} ({context.area} claim): candidate provided an empty answer.",
+                evidence=[],
             )]
             return AnswerEvaluation(
                 assessment=assessment,
                 follow_up=None,
                 needs_follow_up=True,
                 evidence_sufficient=False,
-                evidence=code_evidence,
+                evidence=[],
                 unclear_notes=unclear,
             )
         answer_tokens = tokens(context.answer)
         code_tokens = set().union(*(tokens(c.keywords) | tokens(c.text) for c in context.code_chunks)) if context.code_chunks else set()
         technical_overlap = len(answer_tokens & code_tokens)
         concise_technical = technical_overlap >= 2 or word_count >= 8
+        relevant_evidence = code_evidence if technical_overlap > 0 else []
         assessment = (
             f"Turn {context.turn} recorded ({word_count} word(s), {technical_overlap} code-token match(es)) for {context.area}"
             + (f" on {context.project}." if context.project else ".")
@@ -149,15 +151,15 @@ class DeterministicAnswerEvaluator:
             if needs_follow_up else None
         )
         unclear = [NoteItem(
-            text=f"Turn {context.turn} ({context.area}): answer recorded; awaiting model-grounded claim verification.",
-            evidence=code_evidence,
+            text=f"Turn {context.turn} ({context.area} claim): answer recorded; awaiting model-grounded claim verification.",
+            evidence=relevant_evidence,
         )]
         return AnswerEvaluation(
             assessment=assessment,
             follow_up=follow_up,
             needs_follow_up=needs_follow_up,
             evidence_sufficient=concise_technical,
-            evidence=code_evidence,
+            evidence=relevant_evidence,
             unclear_notes=unclear,
         )
 
@@ -387,7 +389,11 @@ class InterviewSession:
             for t in self.turns[-3:]
         )
 
+        suggest_deadline = monotonic() + 15.0
+        fallback_gen = DeterministicQuestionGenerator()
+
         for attempt in range(3):
+            remaining_seconds = suggest_deadline - monotonic()
             ctx = QuestionContext(
                 turn_number=self.questions_asked + 1,
                 remaining_budget=self.remaining_budget,
@@ -407,10 +413,14 @@ class InterviewSession:
                 open_claims=open_claims,
                 requirements=req_labels,
                 previous_turns=prev_turns,
+                timeout_seconds=max(0.0, remaining_seconds),
             )
-            generated = self.question_generator.generate(ctx)
-            if generated.used_fallback:
-                self.fallback_count += 1
+            if remaining_seconds <= 1.0 or (attempt > 0 and self.fallback_count > 0):
+                generated = fallback_gen.generate(ctx)
+            else:
+                generated = self.question_generator.generate(ctx)
+                if generated.used_fallback:
+                    self.fallback_count += 1
             q_text = _one_line(generated.question)
             if _normalize_question(q_text) not in self.asked_normalized:
                 suggestion = Suggestion(
@@ -424,6 +434,22 @@ class InterviewSession:
                 self.pending_slot_index = slot_idx
                 self.pending_chunks = chunks
                 return suggestion
+
+        fb = fallback_gen.generate(ctx)
+        fb_text = _one_line(fb.question)
+        if _normalize_question(fb_text) not in self.asked_normalized:
+            self.fallback_count += 1
+            suggestion = Suggestion(
+                question=fb_text,
+                reason=_one_line(fb.reason),
+                area=fb.area,
+                project=fb.project,
+                evidence=list(fb.evidence),
+            )
+            self.pending_suggestion = suggestion
+            self.pending_slot_index = slot_idx
+            self.pending_chunks = chunks
+            return suggestion
 
         suggestion = Suggestion(
             question=None,

@@ -13,6 +13,7 @@ wheelhouse/
 *.bundle
 starter-kit/
 AI-interviewer-starter-kit.zip
+starter-kit-private.tar.gz
 /AI Interviewer Problem Statement.pdf
 /AI Interviewer Hackathon Winning Roadmap.docx
 bench-results/
