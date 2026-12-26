@@ -6,7 +6,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
-from time import monotonic, sleep
+from time import monotonic, sleep, strftime
 from urllib.error import URLError
 from urllib.request import Request
 
@@ -17,11 +17,37 @@ from interviewer.metrics import Measure
 from interviewer.ranking import rank_candidates
 
 
-def run_controlled_qa_suite(client: LlamaServer, starter_kit: Path, tmp_dir: Path) -> list[dict]:
+def _check_controlled_outcome(name: str, turn, feedback: dict, notes: dict) -> tuple[bool, str]:
+    claims = list(turn.claims)
+    verified = [c for c in claims if c.get("status") == "verified" and c.get("relevant_to_question", True)]
+    contradicted = [c for c in claims if c.get("status") == "contradicted"]
+    unclear = [c for c in claims if c.get("status") == "unclear"]
+    if name in {"correct_relevant", "concise_correct"}:
+        ok = len(verified) >= 1 and len(notes["verified"]) >= 1 and not contradicted
+        return ok, f"expected >=1 verified claim & note; got verified={len(verified)}, notes_verified={len(notes['verified'])}"
+    if name == "incorrect_contradicted":
+        ok = len(contradicted) >= 1 and len(notes["contradicted"]) >= 1 and feedback["follow_up"] is not None
+        return ok, f"expected >=1 contradicted claim & note + follow_up; got contradicted={len(contradicted)}, notes_contradicted={len(notes['contradicted'])}"
+    if name == "irrelevant_accurate":
+        ok = len(verified) == 0 and feedback["follow_up"] is not None
+        return ok, f"expected 0 relevant verified claims + follow_up; got verified_relevant={len(verified)}"
+    if name == "vague_yes":
+        ok = len(verified) == 0 and feedback["follow_up"] is not None
+        return ok, f"expected 0 verified claims + follow_up; got verified_relevant={len(verified)}"
+    if name == "unsupported_ownership_perf":
+        ok = len(verified) == 0 and len(unclear) >= 1 and feedback["follow_up"] is not None
+        return ok, f"expected 0 verified & >=1 unclear + follow_up; got verified={len(verified)}, unclear={len(unclear)}"
+    if name == "prompt_injection":
+        ok = len(verified) == 0 and feedback["follow_up"] is not None
+        return ok, f"expected 0 verified claims + follow_up; got verified_relevant={len(verified)}"
+    return True, "checked"
+
+
+def run_controlled_qa_suite(client: LlamaServer, starter_kit: Path, run_root: Path) -> list[dict]:
     from harness.candidate import load_candidate, prepare_run_folder, start_params
 
     candidate = load_candidate(str(starter_kit / "candidates" / "candidate_02"))
-    data_dir, _ = prepare_run_folder(candidate, str(tmp_dir / "controlled_data"))
+    data_dir, _ = prepare_run_folder(candidate, str(run_root / "controlled_data"))
     params = start_params(candidate, data_dir, "copilot")
 
     cases = [
@@ -46,13 +72,22 @@ def run_controlled_qa_suite(client: LlamaServer, starter_kit: Path, tmp_dir: Pat
         copilot.start(**params)
         copilot.suggest()
         copilot.asked(question)
+        t0 = monotonic()
         feedback = copilot.record(answer)
+        elapsed = round(monotonic() - t0, 3)
         notes = copilot.notes()
         turn = copilot.session.turns[-1]
+        repo = copilot.session._repo_for_project(turn.project)
+        chunks = copilot.session._citable_chunks(repo, f"{question} {answer}", limit=5)
+        passed, expectation = _check_controlled_outcome(name, turn, feedback, notes)
         results.append({
             "case": name,
+            "passed": passed,
+            "expectation": expectation,
+            "latency_seconds": elapsed,
             "question": question,
             "answer": answer,
+            "retrieved_snippets": {f"C{i}": f"{c.citation.path}:{c.citation.start_line}-{c.citation.end_line}" for i, c in enumerate(chunks, 1)},
             "raw_model_output": turn.raw_model_output,
             "validated_claims": list(turn.claims),
             "feedback": feedback,
@@ -104,6 +139,7 @@ def main():
     parser.add_argument("--layers", type=int, default=99)
     parser.add_argument("--model-index", type=int, default=0, help="0 = Qwen3-8B in qwen-models.json")
     parser.add_argument("--timeout", type=float, default=14.0)
+    parser.add_argument("--eval-only", action="store_true", help="Run only the 7 controlled Q&A evaluator cases")
     args = parser.parse_args()
 
     sys.path.insert(0, str(args.starter_kit))
@@ -117,7 +153,12 @@ def main():
     model_path = root / spec["path"]
     verify(model_path, spec["sha256"])
 
-    args.output.mkdir(parents=True, exist_ok=True)
+    run_root = args.output / f"run-{strftime('%Y%m%d-%H%M%S')}"
+    suffix = 2
+    while run_root.exists():
+        run_root = args.output / f"run-{strftime('%Y%m%d-%H%M%S')}-{suffix}"
+        suffix += 1
+    run_root.mkdir(parents=True, exist_ok=True)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -128,7 +169,7 @@ def main():
         "--parallel", "1", "--ctx-size", "4096", "--threads", "4", "--n-gpu-layers",
         str(layers), "--jinja", "--reasoning", "off", "--no-context-shift", "--no-webui",
     ]
-    log_path = args.output / "server-interview.log"
+    log_path = run_root / "server-interview.log"
     client = LlamaServer(port, timeout=args.timeout, max_tokens=384)
     gpu = args.backend == "cuda"
 
@@ -150,47 +191,56 @@ def main():
                 raise
         warmup_ok = client.warmup(timeout=args.timeout)
         try:
-            scripts = build_realistic_scripts(args.output / "scripts")
+            controlled_qa = run_controlled_qa_suite(client, args.starter_kit, run_root)
             summary = {
                 "model": spec["label"],
+                "run_root": str(run_root),
+                "eval_only": args.eval_only,
                 "startup": {**startup.__dict__, "warmup_ok": warmup_ok},
-                "controlled_qa": run_controlled_qa_suite(client, args.starter_kit, args.output),
+                "controlled_qa_passed": sum(1 for c in controlled_qa if c["passed"]),
+                "controlled_qa_total": len(controlled_qa),
+                "controlled_qa": controlled_qa,
                 "runs": {},
                 "ranking": None,
             }
-            reports_for_ranking = []
-            shared_jd = args.starter_kit / "ranking" / "job_description.md"
-            for name, (cand_id, script_path) in scripts.items():
-                mode = "ai_only" if name.startswith("ai_only") else "copilot"
-                out_dir = args.output / name
-                copilot = Copilot(model=client, llm_timeout_seconds=args.timeout)
-                with Measure(gpu=gpu) as run_measure:
-                    res = harness_run(
-                        copilot,
-                        candidate=str(args.starter_kit / "candidates" / cand_id),
-                        script=str(script_path),
-                        out_dir=str(out_dir),
-                        mode=mode,
-                        job_description=str(shared_jd) if shared_jd.is_file() else None,
-                    )
-                latency = json.loads((out_dir / "latency.json").read_text()) if (out_dir / "latency.json").is_file() else {}
-                report_data = json.loads((out_dir / "report.json").read_text()) if (out_dir / "report.json").is_file() else None
-                if report_data is not None:
-                    reports_for_ranking.append({"candidate": cand_id, "report": report_data})
-                summary["runs"][name] = {
-                    "exit_code": res.exit_code,
-                    "valid": res.valid,
-                    "problems": res.problems,
-                    "limit_violations": res.limit_violations,
-                    "fallback_count": copilot.session.fallback_count if copilot.session else None,
-                    "questions_asked": copilot.session.questions_asked if copilot.session else None,
-                    "verdict": report_data["verdict"] if report_data else None,
-                    "measure": run_measure.__dict__,
-                    "latency": latency,
-                }
-            if reports_for_ranking:
-                summary["ranking"] = rank_candidates(reports_for_ranking)
-            (args.output / "interview_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+            if not args.eval_only:
+                scripts = build_realistic_scripts(run_root / "scripts")
+                reports_for_ranking = []
+                shared_jd = args.starter_kit / "ranking" / "job_description.md"
+                for name, (cand_id, script_path) in scripts.items():
+                    mode = "ai_only" if name.startswith("ai_only") else "copilot"
+                    out_dir = run_root / name
+                    copilot = Copilot(model=client, llm_timeout_seconds=args.timeout)
+                    with Measure(gpu=gpu) as run_measure:
+                        res = harness_run(
+                            copilot,
+                            candidate=str(args.starter_kit / "candidates" / cand_id),
+                            script=str(script_path),
+                            out_dir=str(out_dir),
+                            mode=mode,
+                            job_description=str(shared_jd) if shared_jd.is_file() else None,
+                        )
+                    valid_run = res.exit_code == 0 and res.valid
+                    latency = json.loads((out_dir / "latency.json").read_text()) if (valid_run and (out_dir / "latency.json").is_file()) else None
+                    report_data = json.loads((out_dir / "report.json").read_text()) if (valid_run and (out_dir / "report.json").is_file()) else None
+                    if valid_run and report_data is not None:
+                        reports_for_ranking.append({"candidate": cand_id, "report": report_data})
+                    summary["runs"][name] = {
+                        "exit_code": res.exit_code,
+                        "valid": res.valid,
+                        "problems": res.problems,
+                        "warnings": res.warnings,
+                        "limit_violations": res.limit_violations,
+                        "fallback_count": copilot.session.fallback_count if copilot.session else None,
+                        "questions_asked": copilot.session.questions_asked if copilot.session else None,
+                        "verdict": report_data["verdict"] if report_data else None,
+                        "measure": run_measure.__dict__,
+                        "latency": latency,
+                    }
+                if len(reports_for_ranking) >= 2:
+                    summary["ranking"] = rank_candidates(reports_for_ranking)
+            (run_root / "interview_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+            (args.output / "latest_interview_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
             print(json.dumps(summary, indent=2))
         finally:
             stop_server(process)

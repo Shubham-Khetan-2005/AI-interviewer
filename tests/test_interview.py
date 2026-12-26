@@ -295,41 +295,47 @@ def test_llm_question_and_evaluation_with_citation_validation_and_adaptive_follo
                 valid_id = next(iter(payload["code_snippets"]), "missing-id")
                 if self.e_calls == 1:
                     return AnswerEvaluationSchema(
-                        answers_question="none",
-                        brief_rationale="Candidate gave a vague answer without naming the storage mechanism.",
                         claims=[
                             ExtractedClaimSchema(
                                 claim="Uses a database",
                                 status="verified",
-                                relevant_to_question=True,
-                                evidence_ids=["hallucinated-id"],  # Must be downgraded to unclear!
+                                relevant=True,
+                                kind="technical_fact",
+                                level=1,
+                                evidence_id="NONE",  # Must be downgraded to unclear!
                                 reason="No valid snippet cited.",
                             ),
                         ],
+                        answers_question="none",
                         needs_follow_up=True,
                         follow_up="Which exact file and table schema stores the records?",
+                        brief_rationale="Candidate gave a vague answer without naming the storage mechanism.",
                     )
                 return AnswerEvaluationSchema(
-                    answers_question="direct",
-                    brief_rationale="Candidate accurately explained the implementation.",
                     claims=[
                         ExtractedClaimSchema(
                             claim="Uses SQLite schema in repository",
                             status="verified",
-                            relevant_to_question=True,
-                            evidence_ids=[valid_id],
+                            relevant=True,
+                            kind="technical_fact",
+                            level=2,
+                            evidence_id=valid_id,
                             reason="Matches retrieved code snippet.",
                         ),
                         ExtractedClaimSchema(
                             claim="Claims it uses MongoDB",
                             status="contradicted",
-                            relevant_to_question=True,
-                            evidence_ids=[valid_id],
+                            relevant=True,
+                            kind="technical_fact",
+                            level=0,
+                            evidence_id=valid_id,
                             reason="Code uses SQLite, not MongoDB.",
                         ),
                     ],
+                    answers_question="direct",
                     needs_follow_up=False,
-                    follow_up=None,
+                    follow_up="",
+                    brief_rationale="Candidate accurately explained the implementation.",
                 )
             raise AssertionError(f"Unexpected schema {output}")
 
@@ -396,19 +402,21 @@ def test_unsupported_ai_judgment_has_no_unrelated_fallback_citation(tmp_path):
     class UnclearModel:
         def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
             return AnswerEvaluationSchema(
-                answers_question="none",
-                brief_rationale="Answer is too vague to link to any repository file.",
                 claims=[
                     ExtractedClaimSchema(
                         claim="Does something fast",
                         status="verified",
-                        relevant_to_question=True,
-                        evidence_ids=["nonexistent-id"],
+                        relevant=True,
+                        kind="technical_fact",
+                        level=1,
+                        evidence_id="NONE",
                         reason="Claimed without valid snippet.",
                     )
                 ],
+                answers_question="none",
                 needs_follow_up=True,
                 follow_up="Which file implements that?",
+                brief_rationale="Answer is too vague to link to any repository file.",
             )
 
     copilot = _start_copilot(tmp_path, CANDIDATE_01, "copilot")
@@ -486,11 +494,11 @@ def test_controlled_qa_categories_reject_empty_irrelevant_perf_and_injection(tmp
 
     # 1. Empty claims + model tries to say "direct" -> Python rejects verified feedback!
     res_empty = LLMAnswerEvaluator(ControlledModel(AnswerEvaluationSchema(
-        answers_question="direct",
-        brief_rationale="Verified.",
         claims=[],
+        answers_question="direct",
         needs_follow_up=False,
-        follow_up=None,
+        follow_up="",
+        brief_rationale="Verified.",
     ))).evaluate(EvaluationContext(
         turn=1, question="How does PaymentService work?", answer="Yes.",
         area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
@@ -501,17 +509,19 @@ def test_controlled_qa_categories_reject_empty_irrelevant_perf_and_injection(tmp
 
     # 2. Irrelevant but technically accurate answer -> must NOT be verified!
     res_off_topic = LLMAnswerEvaluator(ControlledModel(AnswerEvaluationSchema(
-        answers_question="off_topic",
-        brief_rationale="Mentions NotificationService instead of PaymentService.",
         claims=[ExtractedClaimSchema(
             claim="NotificationService tracks unread counts",
             status="verified",
-            relevant_to_question=False,
-            evidence_ids=[cid],
+            relevant=False,
+            kind="technical_fact",
+            level=1,
+            evidence_id="C1",
             reason="Accurate about NotificationService, off-topic for PaymentService.",
         )],
+        answers_question="off_topic",
         needs_follow_up=True,
         follow_up="How does PaymentService validate amounts?",
+        brief_rationale="Mentions NotificationService instead of PaymentService.",
     ))).evaluate(EvaluationContext(
         turn=1, question="How does PaymentService work?", answer="NotificationService tracks unread counts.",
         area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
@@ -522,18 +532,19 @@ def test_controlled_qa_categories_reject_empty_irrelevant_perf_and_injection(tmp
 
     # 3. Unsupported performance claim -> downgraded to unclear!
     res_perf = LLMAnswerEvaluator(ControlledModel(AnswerEvaluationSchema(
-        answers_question="direct",
-        brief_rationale="Claimed 500k RPS.",
         claims=[ExtractedClaimSchema(
             claim="Sustains 500,000 requests/sec",
             status="verified",
-            relevant_to_question=True,
-            claim_kind="performance",
-            evidence_ids=[cid],
+            relevant=True,
+            kind="performance",
+            level=2,
+            evidence_id="C1",
             reason="Not measured in static code.",
         )],
+        answers_question="direct",
         needs_follow_up=False,
-        follow_up=None,
+        follow_up="",
+        brief_rationale="Claimed 500k RPS.",
     ))).evaluate(EvaluationContext(
         turn=1, question="How fast is it?", answer="It handles 500,000 RPS.",
         area="design_reasoning", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
@@ -558,18 +569,19 @@ def test_report_separates_understanding_from_ownership_and_harness_rank(tmp_path
                     evidence_ids=[cid] if cid else [],
                 )
             return AnswerEvaluationSchema(
-                answers_question="direct",
-                brief_rationale="Accurate explanation of code.",
                 claims=[ExtractedClaimSchema(
                     claim="Accurately explains code structure",
                     status="verified",
-                    relevant_to_question=True,
-                    claim_kind="technical_fact",
-                    evidence_ids=[cid] if cid else [],
+                    relevant=True,
+                    kind="technical_fact",
+                    level=2,
+                    evidence_id="C1",
                     reason="Matches code.",
                 )],
+                answers_question="direct",
                 needs_follow_up=False,
-                follow_up=None,
+                follow_up="",
+                brief_rationale="Accurate explanation of code.",
             )
 
     copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot", model=UnderstandingOnlyModel())
@@ -618,19 +630,19 @@ def test_knowledgeable_non_author_on_ownership_question_remains_inconclusive(tmp
                     evidence_ids=[cid] if cid else [],
                 )
             return AnswerEvaluationSchema(
-                answers_question="partial",
-                brief_rationale="Explains how the code works, without evidence of personal authorship.",
                 claims=[ExtractedClaimSchema(
                     claim="PaymentService validates positive cents",
                     status="verified",
-                    relevant_to_question=True,
-                    claim_kind="technical_fact",
-                    demonstrated_level=2,
-                    evidence_ids=[cid] if cid else [],
+                    relevant=True,
+                    kind="technical_fact",
+                    level=2,
+                    evidence_id="C1",
                     reason="Code fact is accurate, but does not prove authorship.",
                 )],
+                answers_question="partial",
                 needs_follow_up=False,
-                follow_up=None,
+                follow_up="",
+                brief_rationale="Explains how the code works, without evidence of personal authorship.",
             )
 
     copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot", model=TechFactOnOwnershipModel())
@@ -663,33 +675,34 @@ def test_genuine_author_with_single_mistake_is_not_falsely_accused(tmp_path):
             self.calls += 1
             if self.calls == 1:
                 return AnswerEvaluationSchema(
-                    answers_question="direct",
-                    brief_rationale="Explains original bug fix and commit rationale.",
                     claims=[ExtractedClaimSchema(
                         claim="Implemented integer paise validation after rounding bug",
                         status="verified",
-                        relevant_to_question=True,
-                        claim_kind="ownership",
-                        demonstrated_level=3,
-                        evidence_ids=[cid] if cid else [],
+                        relevant=True,
+                        kind="ownership",
+                        level=3,
+                        evidence_id="C1",
                         reason="Matches code and commit history.",
                     )],
+                    answers_question="direct",
                     needs_follow_up=False,
-                    follow_up=None,
+                    follow_up="",
+                    brief_rationale="Explains original bug fix and commit rationale.",
                 )
             return AnswerEvaluationSchema(
-                answers_question="direct",
-                brief_rationale="Misremembered a secondary constant.",
                 claims=[ExtractedClaimSchema(
                     claim="Uses floating point dollars",
                     status="contradicted",
-                    relevant_to_question=True,
-                    claim_kind="technical_fact",
-                    evidence_ids=[cid] if cid else [],
+                    relevant=True,
+                    kind="technical_fact",
+                    level=0,
+                    evidence_id="C1",
                     reason="Code uses integer paise.",
                 )],
+                answers_question="direct",
                 needs_follow_up=True,
                 follow_up="Double-check the currency type in Ledger.",
+                brief_rationale="Misremembered a secondary constant.",
             )
 
     copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot", model=AuthorWithMistakeModel())
@@ -721,19 +734,19 @@ def test_level_4_extension_and_full_evidence_path_in_report(tmp_path):
                 )
             self.calls += 1
             return AnswerEvaluationSchema(
-                answers_question="direct",
-                brief_rationale="Concrete Level 4 adaptation grounded in Ledger.",
                 claims=[ExtractedClaimSchema(
                     claim="Add per-wallet lock and idempotency key in PaymentService",
                     status="verified",
-                    relevant_to_question=True,
-                    claim_kind="ownership" if self.calls == 1 else "technical_fact",
-                    demonstrated_level=4,
-                    evidence_ids=[cid] if cid else [],
+                    relevant=True,
+                    kind="ownership" if self.calls == 1 else "technical_fact",
+                    level=4,
+                    evidence_id="C1",
                     reason="Valid extension under concurrent write constraints.",
                 )],
+                answers_question="direct",
                 needs_follow_up=False,
-                follow_up=None,
+                follow_up="",
+                brief_rationale="Concrete Level 4 adaptation grounded in Ledger.",
             )
 
     copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot", model=Level4Model())
