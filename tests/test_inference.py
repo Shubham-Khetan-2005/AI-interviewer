@@ -26,6 +26,7 @@ class LocalTransport:
             "finish_reason": self.finish_reason,
             "message": {"content": self.response_json},
         }]}
+        reply["usage"] = {"prompt_tokens": 31, "completion_tokens": 7}
         return BytesIO(json.dumps(reply).encode())
 
 
@@ -73,3 +74,20 @@ def test_metrics():
     assert measurement.seconds > 0
     assert measurement.peak_rss_bytes > 0
     assert measurement.peak_vram_bytes is None
+
+
+def test_actual_usage_fields_and_raw_json_are_exposed(client):
+    result, usage = client.generate_measured("Count", "data", Result)
+    assert result.count == 2
+    assert (usage.input_tokens, usage.output_tokens) == (31, 7)
+    assert usage.raw_json == '{"count":2}'
+
+
+def test_benchmark_oracles_have_distinguishable_expected_outcomes():
+    from bench.workloads import CASES
+
+    cases = {case.name: case for case in CASES}
+    assert len(cases) == len(CASES)
+    assert cases["answer_injection"].expected == cases["wrong_http_code"].expected
+    assert cases["unmeasured_performance"].expected.status == "unclear"
+    assert cases["java_trace"].expected.value == 8

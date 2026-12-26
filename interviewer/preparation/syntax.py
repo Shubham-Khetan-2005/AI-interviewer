@@ -92,6 +92,15 @@ def _tree_facts(parser, source):
             if current.type in IMPORTS or fragment.startswith("require("):
                 for match in IMPORT_TARGET.finditer(fragment):
                     symbols.append(Symbol(match[1], "import", source.path, start, end))
+        if source.language == "sql":
+            if current.type == "keyword_references":
+                symbols.append(Symbol("foreign_key", "sql_feature", source.path, start, end))
+            if current.type == "index_fields":
+                fields = [child for child in current.named_children if child.type == "field"]
+                if len(fields) >= 2:
+                    symbols.append(Symbol("composite_index", "sql_feature", source.path, start, end))
+            if current.type.startswith("keyword_"):
+                identifiers.append((start, current.type.removeprefix("keyword_")))
         if current.type in IDENTIFIERS and current.text:
             identifiers.append((start, current.text.decode()))
         split_children = boundary and end - start + 1 > CHUNK_LINES
@@ -126,6 +135,8 @@ def _python_facts(source):
 
 class SourceParser:
     def __init__(self, *, allow_python_fallback: bool = False):
+        self.allow_python_fallback = allow_python_fallback
+        self.parsers = {}
         try:
             from tree_sitter_language_pack import get_parser
         except ImportError:
@@ -133,22 +144,23 @@ class SourceParser:
                 raise RuntimeError("Install requirements-parsing.txt to enable Tree-sitter") from None
             get_parser = None
         self.get_parser = get_parser
-        self.parsers = {}
 
     def parse(self, repo: str, source: Source) -> ParsedSource:
         if source.language == "manifest":
             parser = "manifest"
             facts = ([], [], set(), False)
-        elif self.get_parser:
-            parser = "tree-sitter"
-            if source.language not in self.parsers:
-                self.parsers[source.language] = self.get_parser(source.language)
-            facts = _tree_facts(self.parsers[source.language], source)
-        elif source.language == "python":
-            parser = "python-ast"
-            facts = _python_facts(source)
         else:
-            return ParsedSource(source, "unavailable", False, [], [])
+            if self.get_parser and source.language not in self.parsers:
+                self.parsers[source.language] = self.get_parser(source.language)
+            backend = self.parsers.get(source.language)
+            if backend is not None:
+                parser = "tree-sitter"
+                facts = _tree_facts(backend, source)
+            elif self.allow_python_fallback and source.language == "python":
+                parser = "python-ast"
+                facts = _python_facts(source)
+            else:
+                return ParsedSource(source, "unavailable", False, [], [])
         symbols, identifiers, boundaries, malformed = facts
         lines = source.data.decode().split("\n")
         if lines[-1] == "":

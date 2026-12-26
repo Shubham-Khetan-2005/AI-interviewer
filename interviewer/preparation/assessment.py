@@ -74,6 +74,43 @@ def check_claim(quote: str, chunks: list[CodeChunk], build: BuildSummary | None)
     return brief
 
 
+TEST_COUNT_CLAIM = re.compile(r"\b(\d+) (?:unit and API |unit |API |unittest )?tests\b", re.I)
+TEST_SUMMARIES = (
+    re.compile(r"(?m)^Ran (\d+) tests? in [0-9.]+s[ \t]*$"),
+    re.compile(r"(?m)^# tests (\d+)[ \t]*$"),
+    re.compile(r"(?m)^(\d+) passed, 0 failed[ \t]*$"),
+)
+
+
+def _test_run_fact(quote, claim, chunks, build):
+    if not build or build.input.run_exit_code != 0:
+        return None
+    count = TEST_COUNT_CLAIM.search(claim)
+    if not count:
+        return None
+    matches = [match for pattern in TEST_SUMMARIES for match in pattern.finditer(build.run_output)]
+    if len(matches) != 1 or int(matches[0][1]) != int(count[1]):
+        return None
+    if matches[0][0].startswith("# tests") and not re.search(
+        rf"(?m)^# pass {int(count[1])}[ \t]*$", build.run_output,
+    ):
+        return None
+    anchor = next((chunk for chunk in chunks if
+                   any(part in {"tests", "test"} for part in PurePosixPath(chunk.citation.path).parts[:-1])
+                   and any(
+                       symbol.name.casefold().startswith("test") and symbol.kind != "import"
+                       for symbol in chunk.symbols
+                   )), None)
+    if not anchor:
+        return None
+    return ClaimCheck(
+        claim=f"The supplied run reports {int(count[1])} tests.",
+        status="verified", reason="The supplied successful run reports the count and the repository has test code.",
+        evidence=[TextRef(type="resume", quote=quote), anchor.citation,
+                  BuildRef(repo=build.input.repo, quote=matches[0][0].strip())],
+    )
+
+
 def check_claims(quotes: list[str], chunks: list[CodeChunk], build: BuildSummary | None) -> list[ClaimCheck]:
     checks = []
     observed = set()
@@ -85,51 +122,79 @@ def check_claims(quotes: list[str], chunks: list[CodeChunk], build: BuildSummary
         if check.status != "unverifiable":
             continue
         # Report narrow corroboration as a separate artifact claim, retaining the original claim.
+        run_fact = _test_run_fact(quote, check.claim, chunks, build)
+        if run_fact and run_fact.claim not in observed:
+            observed.add(run_fact.claim)
+            checks.append(run_fact)
         language = re.search(
             r"\b(?:built|wrote|implemented)\b[^.;]{0,130}?\bin (?:plain )?"
             r"(python|javascript|typescript|java|rust|go|c\+\+)(?=\d|\b|[ .,;()]|$)",
             check.claim, re.IGNORECASE,
         )
         facts = []
+        sql_claim = check.claim.casefold()
+        for phrase, feature, statement in (
+            ("foreign key", "foreign_key", "The schema declares a foreign key."),
+            ("composite index", "composite_index", "The schema declares an index over multiple columns."),
+        ):
+            if phrase not in sql_claim or "schema" not in sql_claim:
+                continue
+            if re.search(r"\b(?:no|without|removed|missing|lacks?|omits?|dropped|does not (?:have|use))\b[^.;]{0,32}" + phrase, sql_claim):
+                continue
+            matching = next(((chunk, symbol) for chunk in chunks for symbol in chunk.symbols if
+                             symbol.kind == "sql_feature" and symbol.name == feature
+                             and chunk.citation.start_line <= symbol.start_line <= symbol.end_line <= chunk.citation.end_line),
+                            None)
+            if matching:
+                chunk, symbol = matching
+                facts.append((statement, chunk.citation.model_copy(update={
+                    "start_line": symbol.start_line, "end_line": symbol.end_line,
+                })))
         if language:
             expected = languages[language[1].casefold()]
             anchor = next((chunk for chunk in chunks if chunk.language == expected
                            and any(symbol.kind != "import" for symbol in chunk.symbols)), None)
             if anchor:
-                facts.append((f"The repository contains {language[1]} implementation code.", anchor))
+                facts.append((f"The repository contains {language[1]} implementation code.", anchor.citation))
         if re.match(r"packaged with docker\b", check.claim, re.IGNORECASE):
             docker = _paths(chunks, "Dockerfile")
             if docker and re.search(r"(?im)^\s*FROM\s+\S+", docker.text):
-                facts.append(("The repository contains a Dockerfile with a base image.", docker))
-        for statement, chunk in facts:
+                facts.append(("The repository contains a Dockerfile with a base image.", docker.citation))
+        for statement, citation in facts:
             if statement.casefold() in observed:
                 continue
             observed.add(statement.casefold())
             checks.append(ClaimCheck(
                 claim=statement, status="verified",
                 reason="This is the independently checkable portion of the broader resume claim.",
-                evidence=[TextRef(type="resume", quote=quote), chunk.citation],
+                evidence=[TextRef(type="resume", quote=quote), citation],
             ))
     return checks
 
 
 LANG_TERMS = {"python", "java", "javascript", "typescript", "rust", "go", "c", "cpp"}
 ALIASES = {
-    "rest": {"http", "httpserver", "httprequest", "endpoint", "endpoints", "router", "fastapi", "flask"},
+    "rest": {"httpserver", "httprequest", "basehttprequesthandler", "threadinghttpserver", "endpoint", "endpoints", "router", "fastapi", "flask", "createserver"},
     "sql": {"sql", "sqlite3", "sqlite", "postgresql", "jdbc"},
     "docker": {"dockerfile"},
-    "node": {"node", "package", "createServer"},
+    "node": {"node", "createserver"},
     "testing": {"test", "unittest", "pytest", "junit", "assert"},
     "redis": {"redis"},
     "storage": {"fsync", "wal", "compaction"},
-    "data structures": {"hashmap", "hashtable", "heap", "tombstone", "hash"},
+    "data structures": {"hashmap", "hashtable", "unordered_map", "heap", "tombstone", "tombstones", "rehash", "linkedlist", "deque"},
+    "data quality": {"validate", "validation", "duplicate", "malformed", "missing"},
+    "data consistency": {"transaction", "rollback", "atomic", "concurrent", "lock"},
+    "object-oriented programming": {"class", "interface"},
+    "linux": {"makefile", "cmakelists", "fsync", "unistd"},
     "c++17": {"cpp"},
     "c++": {"cpp"},
     "html and css": {"html", "css"},
 }
 GENERIC = {"a", "an", "the", "to", "of", "and", "or", "in", "you", "with",
            "can", "for", "at", "own", "work", "experience", "using", "use", "api",
-           "good", "able", "have", "technical", "skills", "basic"}
+           "good", "able", "have", "technical", "skills", "basic", "data", "object",
+           "clear", "code", "write", "programming", "structures", "simple", "js", "example", "finding",
+           "fixing", "bug", "involved", "including", "written", "another", "role"}
 
 
 def relevance(requirements: list[Requirement], repo: str, index: Retriever) -> list[RequirementMatch]:
@@ -142,12 +207,28 @@ def relevance(requirements: list[Requirement], repo: str, index: Retriever) -> l
                 vocabulary.update(alias.casefold() for alias in aliases)
         if not vocabulary:
             continue
-        for chunk, score in index.search(" ".join(sorted(vocabulary)), repo=repo, limit=8):
+        for chunk, score in index.search(" ".join(sorted(vocabulary)), repo=repo, limit=16):
+            path = PurePosixPath(chunk.citation.path)
+            is_test = "test" in path.name.casefold() or any(part in {"test", "tests"} for part in path.parts[:-1])
+            if label in LANG_TERMS | {"c++17", "c++", "node.js"} and is_test:
+                continue
+            if label == "node.js" and not (
+                {"createserver", "node"} & tokens(" ".join(symbol.name for symbol in chunk.symbols))
+                or "createserver" in tokens(" ".join(chunk.identifiers))
+            ):
+                continue
             if label in LANG_TERMS and (chunk.language != label or not chunk.symbols):
                 continue
             if label in {"c++17", "c++"} and (chunk.language != "cpp" or not chunk.symbols):
                 continue
             if label == "docker" and PurePosixPath(chunk.citation.path).name != "Dockerfile":
+                continue
+            if (label.startswith("test") or "automated testing" in label) and not (
+                chunk.language != "manifest" and (
+                    any(symbol.name.casefold().startswith("test") for symbol in chunk.symbols)
+                    or {"assert", "unittest", "junit", "pytest"} & tokens(" ".join(chunk.identifiers))
+                )
+            ):
                 continue
             actual = tuple(sorted(vocabulary & tokens(chunk.keywords)))
             if actual:

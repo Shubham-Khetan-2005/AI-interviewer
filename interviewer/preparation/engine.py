@@ -1,6 +1,7 @@
 """Prepare an official brief and a reusable candidate-scoped evidence snapshot."""
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+import subprocess
 from time import monotonic
 from typing import Callable
 
@@ -47,6 +48,7 @@ def _code_anchor(chunks: list[CodeChunk]) -> CodeChunk | None:
             "test" in path.name.casefold() or any(part in {"tests", "test"} for part in path.parts[:-1]),
             chunk.language == "manifest",
             not any(symbol.kind != "import" for symbol in chunk.symbols),
+            path.stem.casefold() in {"main", "__main__", "__init__"},
             chunk.citation.path, chunk.citation.start_line,
         )
 
@@ -54,14 +56,16 @@ def _code_anchor(chunks: list[CodeChunk]) -> CodeChunk | None:
 
 
 def _project_brief(project: ResumeProject, repo: PreparedRepository | None) -> ProjectBrief:
-    chunks = repo.chunks if repo else []
+    citable = repo is not None and repo.repository.reference == "main"
+    chunks = repo.chunks if citable else []
     build = repo.build if repo else None
     claims = check_claims(project.claims, chunks, build)
     statements = []
     overview = "No supplied repository could be matched with confidence."
     relevance_text = "No source evidence was found for the extracted requirements."
     if repo:
-        overview = "The matched snapshot has no parsed source available."
+        overview = ("The matched snapshot has no parsed source available." if citable else
+                    "Repository source lacks an official main-branch citation.")
         anchor = _code_anchor(chunks)
         if anchor:
             cited = anchor.citation
@@ -72,7 +76,7 @@ def _project_brief(project: ResumeProject, repo: PreparedRepository | None) -> P
             if definition:
                 overview = f"The {anchor.language} implementation includes {definition.name} in {cited.path}."
             statements.append(Statement(text=overview, evidence=[cited]))
-        if repo.repository.commits:
+        if citable and repo.repository.commits:
             commit = next((commit for commit in repo.repository.commits if commit.touches_source),
                           repo.repository.commits[0])
             parsed_paths = {chunk.citation.path for chunk in chunks}
@@ -83,7 +87,7 @@ def _project_brief(project: ResumeProject, repo: PreparedRepository | None) -> P
             statements.append(Statement(text=text, evidence=[CommitRef(repo=project.repo, commit=commit.id)]))
         if build:
             statements.extend(build.statements())
-        if repo.matches:
+        if citable and repo.matches:
             labels = ", ".join(match.requirement.label for match in repo.matches)
             relevance_text = f"Code has signals related to {labels}."
             for match in repo.matches:
@@ -108,10 +112,10 @@ def _plan(projects, repositories, requirements):
         return []
     lead = projects[0]
     repo = repositories.get(lead.repo)
-    anchor = _code_anchor(repo.chunks) if repo else None
+    anchor = _code_anchor(repo.chunks) if repo and repo.repository.reference == "main" else None
     code: list[Evidence] = [anchor.citation] if anchor else []
     ownership: list[Evidence] = list(code)
-    if repo:
+    if repo and repo.repository.reference == "main":
         commit = next((commit for commit in repo.repository.commits if commit.touches_source), None)
         if commit:
             ownership.append(CommitRef(repo=lead.repo, commit=commit.id))
@@ -127,6 +131,7 @@ def _plan(projects, repositories, requirements):
     fit_slots = max(1, QUESTION_BUDGET - len(topics) - min(len(projects) - 1, 3))
     for req in ordered_requirements[:fit_slots]:
         pair = next(((p, match) for p in projects if p.repo in repositories
+                     and repositories[p.repo].repository.reference == "main"
                      for match in repositories[p.repo].matches if match.requirement == req), None)
         citations = [pair[1].evidence] if pair else code
         topics.append(Topic(
@@ -139,7 +144,8 @@ def _plan(projects, repositories, requirements):
                             project=lead.name, evidence=code))
     for project in projects[1:]:
         secondary = repositories.get(project.repo)
-        example = _code_anchor(secondary.chunks) if secondary else None
+        example = (_code_anchor(secondary.chunks)
+                   if secondary and secondary.repository.reference == "main" else None)
         topics.append(Topic(area="ownership", project=project.name,
                             focus="Clarify responsibility for a specific part of this project.",
                             evidence=[example.citation] if example else []))
@@ -169,7 +175,10 @@ class PreparationEngine:
                 if monotonic() >= deadline:
                     repo.warnings.append("Syntax scan reached the preparation time budget.")
                     break
-                parsed.append(self.parser.parse(spec.name, source))
+                try:
+                    parsed.append(self.parser.parse(spec.name, source))
+                except (OSError, ValueError, RuntimeError, LookupError, subprocess.SubprocessError):
+                    parsed.append(ParsedSource(source, "failed", True, [], []))
             if any(item.parser == "unavailable" for item in parsed):
                 repo.warnings.append("Tree-sitter is unavailable for some files in this development run.")
             if any(item.malformed for item in parsed):

@@ -1,5 +1,6 @@
 from pathlib import Path
 import subprocess
+import sys
 
 import pytest
 
@@ -230,5 +231,89 @@ def test_official_start_contract_and_evidence(tmp_path, monkeypatch, candidate_i
                 assert reference.commit_problem(evidence["repo"], evidence["commit"]) is None
             else:
                 assert " ".join(evidence["quote"].split()) in " ".join(reference.job_description_text().split())
+    if candidate_id == "candidate_02" and any(
+        item.parser == "tree-sitter" for repo in preparation.repositories.values() for item in repo.parsed
+    ):
+        payments = preparation.index.search("wallet refund debit PaymentService", repo="campus-eats")
+        assert payments[0][0].citation.path.endswith("/PaymentService.java")
+        assert "refund" in payments[0][0].text
+        debt = preparation.index.search("greedy settle outstanding debts", repo="splitkar", limit=3)
+        assert any(chunk.citation.path.endswith("/Ledger.java") for chunk, _ in debt)
+    if candidate_id == "candidate_03" and any(
+        item.parser == "tree-sitter" for repo in preparation.repositories.values() for item in repo.parsed
+    ):
+        schema = preparation.index.search("foreign key composite index", repo="parcel-tracker")
+        assert schema[0][0].citation.path == "parceltrack/schema.sql"
+        assert "REFERENCES parcels(id)" in schema[0][0].text
     assert not problems
     assert not warnings
+
+
+def test_other_branch_and_worktree_keep_non_main_evidence_internal(tmp_path):
+    repo = make_repo(tmp_path, "utility", {"util.py": "def uniqueHelper():\n    return 5\n"})
+    root = Path(repo.path)
+    git(root, "branch", "-m", "trunk")
+    inspected = inspect_repository(repo, float("inf"))
+    assert inspected.reference == "HEAD"
+    assert inspected.commits and inspected.sources[0].committed
+    resume = tmp_path / "resume.txt"
+    resume.write_text("PROJECTS\nutility\n- Written in Python.")
+    jd = tmp_path / "job.md"
+    jd.write_text("Python: write utilities")
+    adapter = Copilot(allow_python_fallback=True)
+    result = adapter.start({"text_path": str(resume), "pdf_path": "/unused.pdf"},
+                           [repo.model_dump()], {"path": str(jd)}, [], "copilot")
+    assert adapter.preparation.index.search("uniqueHelper")
+    assert result["projects"][0]["claims"][0]["status"] == "unverifiable"
+    assert not result["projects"][0]["statements"]
+    assert not any(item["type"] == "code" for topic in result["plan"] for item in topic["evidence"])
+    loose = tmp_path / "loose"
+    loose.mkdir()
+    (loose / "util.py").write_text("def loose_helper():\n    return 1\n")
+    result = inspect_repository(repo.model_copy(update={"path": str(loose)}), float("inf"))
+    assert result.reference is None and result.commits == []
+    assert len(result.sources) == 1 and not result.sources[0].committed
+
+
+def test_test_run_count_is_independent_of_attribution(tmp_path):
+    from interviewer.preparation.assessment import check_claims
+
+    parser = SourceParser(allow_python_fallback=True)
+    code = b"import unittest\nclass Checks(unittest.TestCase):\n    def test_yes(self):\n        self.assertTrue(True)\n"
+    chunks = parser.parse("repo", Source("tests/test_checks.py", "python", code, True)).chunks
+    output = tmp_path / "run.log"
+    output.write_text("Ran 8 tests in 0.01s\nOK\n")
+    build = supplied_build(tmp_path, "repo").model_copy(
+        update={"run_output_path": str(output), "run_exit_code": 0},
+    )
+    claim = "- Wrote 8 unit tests and deployed them in CI."
+    original, fact = check_claims([claim], chunks, analyze_build(build))
+    assert original.status == "unverifiable"
+    assert fact.claim == "The supplied run reports 8 tests."
+    assert fact.status == "verified"
+    output.write_text("Ran 7 tests in 0.01s\nOK\n")
+    assert len(check_claims([claim], chunks, analyze_build(build))) == 1
+
+
+def test_sql_schema_features_are_citable_and_retrievable():
+    pytest.importorskip("tree_sitter_language_pack")
+    from interviewer.preparation.assessment import check_claims
+
+    data = b"CREATE TABLE events (id INT, owner INT REFERENCES users(id));\nCREATE INDEX ix ON events (owner, id);\n"
+    parsed = SourceParser().parse("repo", Source("schema.sql", "sql", data, True))
+    index = BM25(parsed.chunks)
+    assert index.search("foreign key composite index")[0][0].citation.path == "schema.sql"
+    checks = check_claims(["- Designed the schema with a foreign key and a composite index."], parsed.chunks, None)
+    assert [check.status for check in checks] == ["unverifiable", "verified", "verified"]
+    assert len(check_claims(["- The schema was designed without a foreign key."], parsed.chunks, None)) == 1
+
+
+def test_python_fallback_remains_explicit(monkeypatch):
+    monkeypatch.setitem(sys.modules, "tree_sitter_language_pack", None)
+    with pytest.raises(RuntimeError, match="requirements-parsing"):
+        SourceParser()
+    parser = SourceParser(allow_python_fallback=True)
+    python = parser.parse("demo", Source("app.py", "python", b"def run(): return 1", True))
+    java = parser.parse("demo", Source("Main.java", "java", b"class Main {}", True))
+    assert python.parser == "python-ast" and python.chunks
+    assert java.parser == "unavailable" and not java.chunks

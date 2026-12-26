@@ -1,4 +1,5 @@
 """Typed inference over a trusted llama-server on IPv4 loopback."""
+from dataclasses import dataclass
 import json
 from threading import Lock
 from typing import Protocol, TypeVar
@@ -8,6 +9,13 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from pydantic import BaseModel, ValidationError
 
 Output = TypeVar("Output", bound=BaseModel)
+
+
+@dataclass(frozen=True)
+class Usage:
+    input_tokens: int | None
+    output_tokens: int | None
+    raw_json: str
 
 
 class InferenceError(RuntimeError):
@@ -34,6 +42,10 @@ class LlamaServer:
         self.lock = Lock()
 
     def generate(self, instruction: str, data: str, output: type[Output]) -> Output:
+        result, _ = self.generate_measured(instruction, data, output)
+        return result
+
+    def generate_measured(self, instruction: str, data: str, output: type[Output]) -> tuple[Output, Usage]:
         payload = {
             "messages": [
                 {"role": "system", "content": instruction},
@@ -56,6 +68,10 @@ class LlamaServer:
             choice = reply["choices"][0]
             if choice["finish_reason"] != "stop" or choice["message"].get("reasoning_content"):
                 raise InferenceError("Local generation did not finish with a clean structured reply")
-            return output.model_validate_json(choice["message"]["content"], strict=True)
+            content = choice["message"]["content"]
+            result = output.model_validate_json(content, strict=True)
+            usage = reply.get("usage") or {}
+            counts = [usage.get(field) for field in ("prompt_tokens", "completion_tokens")]
+            return result, Usage(*(n if type(n) is int and n >= 0 else None for n in counts), content)
         except (URLError, OSError, ValueError, TypeError, KeyError, IndexError, ValidationError):
             raise InferenceError("Invalid or unavailable local inference response") from None
