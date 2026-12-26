@@ -12,7 +12,9 @@ from urllib.request import Request
 from bench.feasibility import runtime_environment, stop_server, verify
 from interviewer.copilot import Copilot
 from interviewer.inference import LlamaServer
-from interviewer.interview.llm import LLMAnswerEvaluator, TwoStageAnswerEvaluator
+from interviewer.interview.llm import (
+    LLMAnswerEvaluator, ReferenceAnswerEvaluator, TwoStageAnswerEvaluator,
+)
 from interviewer.metrics import Measure
 
 
@@ -199,6 +201,8 @@ def run_for_model(server: Path, model_idx: int, model_spec: dict, model_path: Pa
                 preps[cand_id] = (params, cop.preparation)
 
             all_modes = [
+                ("auto_reference", "auto", ReferenceAnswerEvaluator(client, timeout_seconds=timeout)),
+                ("manual_reference", "manual", ReferenceAnswerEvaluator(client, timeout_seconds=timeout)),
                 ("auto_single", "auto", LLMAnswerEvaluator(client, timeout_seconds=timeout)),
                 ("manual_single", "manual", LLMAnswerEvaluator(client, timeout_seconds=timeout)),
                 ("manual_twostage", "manual", TwoStageAnswerEvaluator(client, timeout_seconds=timeout)),
@@ -261,7 +265,7 @@ def main():
     parser.add_argument("--layers", type=int, default=99)
     parser.add_argument("--timeout", type=float, default=14.0)
     parser.add_argument("--model-filter", default="Qwen3-8B", help="Model label substring or 'all'")
-    parser.add_argument("--modes", default="auto_single,manual_single", help="Comma-separated modes")
+    parser.add_argument("--modes", default="auto_reference,manual_reference", help="Comma-separated modes")
     args = parser.parse_args()
 
     sys.path.insert(0, str(args.starter_kit))

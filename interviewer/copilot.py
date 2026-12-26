@@ -2,7 +2,7 @@
 from .inference import LocalModel
 from .interview.contracts import AnswerEvaluator, QuestionGenerator
 from .interview.engine import InterviewSession
-from .interview.llm import LLMAnswerEvaluator, LLMQuestionGenerator
+from .interview.llm import ReferenceAnswerEvaluator, ReferenceQuestionGenerator
 from .preparation.contracts import StartParams
 from .preparation.engine import Preparation, PreparationEngine
 from .ranking import rank_candidates
@@ -17,20 +17,22 @@ class Copilot:
         question_generator: QuestionGenerator | None = None,
         answer_evaluator: AnswerEvaluator | None = None,
         llm_timeout_seconds: float = 14.0,
+        precompute_slots: int = 3,
     ):
         self.engine = PreparationEngine(allow_python_fallback=allow_python_fallback)
         self.model = model
+        self.precompute_slots = precompute_slots
         if question_generator is not None:
             self.question_generator = question_generator
         elif model is not None:
-            self.question_generator = LLMQuestionGenerator(model, timeout_seconds=llm_timeout_seconds)
+            self.question_generator = ReferenceQuestionGenerator(model, timeout_seconds=llm_timeout_seconds)
         else:
             self.question_generator = None
 
         if answer_evaluator is not None:
             self.answer_evaluator = answer_evaluator
         elif model is not None:
-            self.answer_evaluator = LLMAnswerEvaluator(model, timeout_seconds=llm_timeout_seconds)
+            self.answer_evaluator = ReferenceAnswerEvaluator(model, timeout_seconds=llm_timeout_seconds)
         else:
             self.answer_evaluator = None
 
@@ -57,6 +59,8 @@ class Copilot:
             question_generator=self.question_generator,
             answer_evaluator=self.answer_evaluator,
         )
+        if self.model is not None and self.precompute_slots > 0:
+            self.session.precompute_top_slots(max_slots=self.precompute_slots)
         return prepared.brief.harness_dict()
 
     def suggest(self) -> dict:

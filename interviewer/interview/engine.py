@@ -176,6 +176,7 @@ class TurnRecord:
     evidence: list[Evidence]
     answer: str | None = None
     feedback: Feedback | None = None
+    expected_points: tuple[str, ...] = ()
     claims: tuple[dict, ...] = ()
     used_fallback: bool = False
     fallback_reason: str | None = None
@@ -223,6 +224,8 @@ class InterviewSession:
         self.pending_suggestion: Suggestion | None = None
         self.pending_slot_index: int | None = None
         self.pending_chunks: list[CodeChunk] = []
+        self.pending_expected_points: tuple[str, ...] = ()
+        self.precomputed: dict[int, tuple[Suggestion, list[CodeChunk], tuple[str, ...]]] = {}
 
         self.asked_normalized: set[str] = set()
         self.used_chunk_ids: set[str] = set()
@@ -395,6 +398,14 @@ class InterviewSession:
             slot_idx = len(self.slots) - 1
 
         slot = self.slots[slot_idx]
+        if slot_idx in self.precomputed and not (slot.asked_count > 0 and slot.follow_ups < 2):
+            pre_sugg, pre_chunks, pre_points = self.precomputed.pop(slot_idx)
+            if _normalize_question(pre_sugg.question or "") not in self.asked_normalized:
+                self.pending_suggestion = pre_sugg
+                self.pending_slot_index = slot_idx
+                self.pending_chunks = pre_chunks
+                self.pending_expected_points = pre_points
+                return pre_sugg
         repo = self._repo_for_project(slot.project)
         query = " ".join(part for part in [slot.focus, slot.project or "", *slot.requirement_ids] if part)
         is_follow_up = slot.asked_count > 0 and slot.follow_ups < 2
@@ -464,6 +475,7 @@ class InterviewSession:
                 self.pending_suggestion = suggestion
                 self.pending_slot_index = slot_idx
                 self.pending_chunks = chunks
+                self.pending_expected_points = tuple(generated.expected_points)
                 return suggestion
 
         fb = fallback_gen.generate(ctx)
@@ -480,6 +492,7 @@ class InterviewSession:
             self.pending_suggestion = suggestion
             self.pending_slot_index = slot_idx
             self.pending_chunks = chunks
+            self.pending_expected_points = ()
             return suggestion
 
         suggestion = Suggestion(
@@ -488,6 +501,58 @@ class InterviewSession:
         )
         self.pending_suggestion = suggestion
         return suggestion
+
+    def precompute_top_slots(self, max_slots: int = 3, *, deadline_seconds: float = 45.0) -> int:
+        if max_slots <= 0:
+            return 0
+        deadline = monotonic() + deadline_seconds
+        count = 0
+        for idx, slot in enumerate(self.slots):
+            if count >= max_slots or monotonic() >= deadline:
+                break
+            if idx in self.precomputed or slot.asked_count > 0:
+                continue
+            repo = self._repo_for_project(slot.project)
+            query = " ".join(part for part in [slot.focus, slot.project or "", *slot.requirement_ids] if part)
+            chunks = self._citable_chunks(repo, query, limit=3, prefer_unused=True)
+            evidence: list[Evidence] = [c.citation for c in chunks[:2]] or list(slot.evidence[:2])
+            project_brief = next((p for p in self.preparation.brief.projects if p.name == slot.project), None)
+            open_claims = tuple(c.claim for c in project_brief.claims if c.status == "unverifiable") if project_brief else ()
+            req_labels = tuple(
+                r.label for r in self.preparation.requirements
+                if not slot.requirement_ids or r.id in slot.requirement_ids
+            )
+            ctx = QuestionContext(
+                turn_number=count + 1,
+                remaining_budget=self.budget - count,
+                mode=self.mode,
+                area=slot.area,
+                project=slot.project,
+                repo=repo,
+                focus=slot.focus,
+                requirement_ids=list(slot.requirement_ids),
+                code_chunks=chunks,
+                evidence=evidence,
+                asked_questions=(),
+                project_overview=project_brief.overview if project_brief else None,
+                project_build_status=project_brief.build_status if project_brief else None,
+                open_claims=open_claims,
+                requirements=req_labels,
+                timeout_seconds=min(12.0, max(1.0, deadline - monotonic())),
+            )
+            generated = self.question_generator.generate(ctx)
+            if generated.used_fallback:
+                continue
+            sugg = Suggestion(
+                question=_one_line(generated.question),
+                reason=_one_line(generated.reason),
+                area=generated.area,
+                project=generated.project,
+                evidence=list(generated.evidence),
+            )
+            self.precomputed[idx] = (sugg, chunks, tuple(generated.expected_points))
+            count += 1
+        return count
 
     def _classify_custom_question(self, question: str) -> tuple[Area, str | None, list[str], list[CodeChunk]]:
         q_tokens = tokens(question)
@@ -563,6 +628,7 @@ class InterviewSession:
             project=project,
             requirement_ids=req_ids,
             evidence=evidence,
+            expected_points=self.pending_expected_points if was_suggested else (),
             retrieved_chunks=list(chunks),
         )
         self.turns.append(record)
@@ -591,6 +657,7 @@ class InterviewSession:
 
         self.pending_suggestion = None
         self.pending_chunks = []
+        self.pending_expected_points = ()
         self.awaiting_record = True
         return {}
 
@@ -634,6 +701,7 @@ class InterviewSession:
             repo=repo,
             requirement_ids=list(turn_record.requirement_ids),
             code_chunks=chunks,
+            expected_points=turn_record.expected_points,
             previous_turns=prev_turns,
             commit_context=commit_context,
         )

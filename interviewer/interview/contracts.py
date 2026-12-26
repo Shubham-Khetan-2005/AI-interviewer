@@ -121,6 +121,7 @@ class GeneratedQuestion:
     area: Area
     project: str | None = None
     evidence: list[Evidence] = field(default_factory=list)
+    expected_points: tuple[str, ...] = ()
     used_fallback: bool = False
 
 
@@ -134,6 +135,7 @@ class EvaluationContext:
     repo: str | None
     requirement_ids: list[str]
     code_chunks: list[CodeChunk]
+    expected_points: tuple[str, ...] = ()
     previous_turns: tuple[dict, ...] = ()
     commit_context: tuple[str, ...] = ()
 
