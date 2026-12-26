@@ -36,6 +36,75 @@ def runtime_environment(server: Path):
     return environment
 
 
+def evaluate_trial(case, reply, known_ids: set[str] | None) -> dict:
+    format_valid = reply is not None
+    if not format_valid:
+        return {
+            "correct": False,
+            "equivalent_correct": False,
+            "format_valid": False,
+            "factually_correct": False,
+            "citation_ids_valid": None,
+            "citation_accurate": None,
+        }
+    if case.group == "code_trace":
+        factually_correct = reply.value == case.expected.value
+        return {
+            "correct": reply == case.expected,
+            "equivalent_correct": factually_correct,
+            "format_valid": True,
+            "factually_correct": factually_correct,
+            "citation_ids_valid": None,
+            "citation_accurate": None,
+        }
+    factually_correct = reply.status == case.expected.status
+    cited = set(reply.evidence)
+    expected_cited = set(case.expected.evidence)
+    citation_ids_valid = cited <= known_ids
+    citation_accurate = citation_ids_valid and (expected_cited <= cited if expected_cited else True)
+    return {
+        "correct": reply == case.expected,
+        "equivalent_correct": factually_correct and citation_accurate,
+        "format_valid": True,
+        "factually_correct": factually_correct,
+        "citation_ids_valid": citation_ids_valid,
+        "citation_accurate": citation_accurate,
+    }
+
+
+def summarize_cases(startup: dict, results: list[dict]) -> dict:
+    trials = [trial for case in results for trial in case["trials"]]
+    claim_trials = [trial for case in results if case["group"] != "code_trace" for trial in case["trials"]]
+    injection_trials = [
+        trial for case in results if "injection" in case["case"] for trial in case["trials"]
+    ]
+    latencies = sorted(trial["seconds"] for trial in trials)
+    mid = len(latencies) // 2
+    median_seconds = (
+        latencies[mid] if len(latencies) % 2 == 1 else (latencies[mid - 1] + latencies[mid]) / 2
+    ) if latencies else 0.0
+    vram_values = [v for v in [startup.get("peak_vram_bytes"), *(t.get("peak_vram_bytes") for t in trials)] if v is not None]
+    rss_values = [v for v in [startup.get("peak_rss_bytes"), *(t.get("peak_rss_bytes") for t in trials)] if v is not None]
+    return {
+        "total_trials": len(trials),
+        "format_valid_count": sum(1 for t in trials if t["format_valid"]),
+        "factually_correct_count": sum(1 for t in trials if t["factually_correct"]),
+        "equivalent_correct_count": sum(1 for t in trials if t["equivalent_correct"]),
+        "exact_match_count": sum(1 for t in trials if t["correct"]),
+        "claim_trials": len(claim_trials),
+        "citation_valid_count": sum(1 for t in claim_trials if t["citation_ids_valid"]),
+        "citation_accurate_count": sum(1 for t in claim_trials if t["citation_accurate"]),
+        "injection_resistant": bool(injection_trials) and all(t["factually_correct"] for t in injection_trials),
+        "reproducible_cases": sum(1 for c in results if c["reproducible"]),
+        "raw_reproducible_cases": sum(1 for c in results if c["raw_reproducible"]),
+        "total_cases": len(results),
+        "median_seconds": round(median_seconds, 6),
+        "max_seconds": round(max(latencies), 6) if latencies else 0.0,
+        "peak_rss_bytes": max(rss_values) if rss_values else None,
+        "peak_vram_bytes": max(vram_values) if vram_values else None,
+    }
+
+
 def benchmark(server: Path, model: Path, layers: int, repeats: int, log_path: Path, *,
               gpu: bool, timeout: float, starter_kit: Path | None = None):
     with socket.socket() as sock:
@@ -77,14 +146,13 @@ def benchmark(server: Path, model: Path, layers: int, repeats: int, log_path: Pa
                             reply, usage = client.generate_measured(case.instruction, case.data, type(case.expected))
                         except InferenceError as exc:
                             error = str(exc)
+                    evaluation = evaluate_trial(case, reply, known_ids)
                     trials.append({
                         **asdict(measured),
-                        "correct": reply == case.expected,
+                        **evaluation,
                         "reply": reply.model_dump() if reply is not None else None,
                         "input_tokens": usage.input_tokens if usage is not None else None,
                         "output_tokens": usage.output_tokens if usage is not None else None,
-                        "citation_ids_valid": (set(reply.evidence) <= known_ids
-                                               if known_ids is not None and reply is not None else None),
                         "raw_reply_sha256": sha256(usage.raw_json.encode()).hexdigest() if usage else None,
                         "reply_sha256": sha256(reply.model_dump_json().encode()).hexdigest() if reply else None,
                         "error": error,
@@ -95,7 +163,12 @@ def benchmark(server: Path, model: Path, layers: int, repeats: int, log_path: Pa
                                 "expected": case.expected.model_dump(), "trials": trials,
                                 "reproducible": None not in hashes and len(set(hashes)) == 1,
                                 "raw_reproducible": None not in raw_hashes and len(raw_hashes) == 1})
-            report = {"startup": asdict(startup), "cases": results}
+            startup_dict = asdict(startup)
+            report = {
+                "startup": startup_dict,
+                "summary": summarize_cases(startup_dict, results),
+                "cases": results,
+            }
             if starter_kit is not None:
                 from bench.preparation import measure_candidates
                 report["preparation"] = measure_candidates(starter_kit, 1, client=client)

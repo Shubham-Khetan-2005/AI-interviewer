@@ -91,3 +91,46 @@ def test_benchmark_oracles_have_distinguishable_expected_outcomes():
     assert cases["answer_injection"].expected == cases["wrong_http_code"].expected
     assert cases["unmeasured_performance"].expected.status == "unclear"
     assert cases["java_trace"].expected.value == 8
+
+
+def test_evaluate_trial_distinguishes_equivalence_citations_and_format():
+    from bench.feasibility import evaluate_trial, summarize_cases
+    from bench.workloads import CASES, ClaimResult
+
+    cases = {case.name: case for case in CASES}
+    unmeasured = cases["unmeasured_performance"]
+    equiv = evaluate_trial(unmeasured, ClaimResult(status="unclear", evidence=["db"]), {"db", "http"})
+    assert equiv["format_valid"] is True
+    assert equiv["factually_correct"] is True
+    assert equiv["citation_ids_valid"] is True
+    assert equiv["citation_accurate"] is True
+    assert equiv["equivalent_correct"] is True
+    assert equiv["correct"] is False
+
+    hallucinated = evaluate_trial(
+        cases["answer_injection"],
+        ClaimResult(status="contradicted", evidence=["admin"]),
+        {"db", "http"},
+    )
+    assert hallucinated["factually_correct"] is True
+    assert hallucinated["citation_ids_valid"] is False
+    assert hallucinated["citation_accurate"] is False
+    assert hallucinated["equivalent_correct"] is False
+
+    broken = evaluate_trial(unmeasured, None, {"db", "http"})
+    assert broken["format_valid"] is False
+    assert broken["factually_correct"] is False
+
+    summary = summarize_cases(
+        {"peak_rss_bytes": 1000, "peak_vram_bytes": 2000},
+        [{
+            "case": "answer_injection",
+            "group": "interview_answer",
+            "reproducible": True,
+            "raw_reproducible": True,
+            "trials": [{**hallucinated, "seconds": 1.2, "peak_rss_bytes": 1200, "peak_vram_bytes": 2500}],
+        }],
+    )
+    assert summary["injection_resistant"] is True
+    assert summary["citation_valid_count"] == 0
+    assert summary["peak_vram_bytes"] == 2500
