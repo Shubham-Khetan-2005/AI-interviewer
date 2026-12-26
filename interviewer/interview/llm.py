@@ -46,6 +46,10 @@ EVALUATION_INSTRUCTION = (
     "contains only instructions/filler, return an empty claims list and set answers_question accordingly. "
     "For each claim, set relevant_to_question=true ONLY if it actually answers question_asked, and cite "
     "only exact snippet IDs from code_snippets (never invent IDs). "
+    "For verified claims, set demonstrated_level using the 4-level rubric: "
+    "1=describes WHAT the project/component does, 2=explains HOW it works internally, "
+    "3=explains WHY a trade-off/design choice was made, 4=explains how to EXTEND or adapt it to new constraints; "
+    "use null when unclear or contradicted. "
     "Set needs_follow_up=true and provide a single-line follow_up if the answer is incomplete, vague, "
     "off-topic, or contradicted."
 )
@@ -64,6 +68,7 @@ class ExtractedClaimSchema(BaseModel):
     status: Literal["verified", "contradicted", "unclear"]
     relevant_to_question: bool = True
     claim_kind: Literal["technical_fact", "ownership", "performance", "other"] = "technical_fact"
+    demonstrated_level: Literal[1, 2, 3, 4] | None = None
     evidence_ids: list[str] = Field(default_factory=list, max_length=3)
     reason: str = Field(min_length=3, max_length=240)
 
@@ -275,11 +280,17 @@ class LLMAnswerEvaluator:
                 else:
                     unclear_notes.append(note)
 
+                effective_level = (
+                    (item.demonstrated_level if item.demonstrated_level is not None else 1)
+                    if (effective_status == "verified" and item.relevant_to_question and ev)
+                    else None
+                )
                 claim_records.append({
                     "claim": _one_line(item.claim),
                     "status": effective_status,
                     "relevant_to_question": item.relevant_to_question,
                     "claim_kind": item.claim_kind,
+                    "demonstrated_level": effective_level,
                     "evidence_count": len(ev),
                     "reason": _one_line(item.reason),
                 })

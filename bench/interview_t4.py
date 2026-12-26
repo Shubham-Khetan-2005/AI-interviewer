@@ -159,6 +159,7 @@ def main():
                 "ranking": None,
             }
             reports_for_ranking = []
+            shared_jd = args.starter_kit / "ranking" / "job_description.md"
             for name, (cand_id, script_path) in scripts.items():
                 mode = "ai_only" if name.startswith("ai_only") else "copilot"
                 out_dir = args.output / name
@@ -170,6 +171,7 @@ def main():
                         script=str(script_path),
                         out_dir=str(out_dir),
                         mode=mode,
+                        job_description=str(shared_jd) if shared_jd.is_file() else None,
                     )
                 latency = json.loads((out_dir / "latency.json").read_text()) if (out_dir / "latency.json").is_file() else {}
                 report_data = json.loads((out_dir / "report.json").read_text()) if (out_dir / "report.json").is_file() else None

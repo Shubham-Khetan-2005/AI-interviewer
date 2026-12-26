@@ -66,38 +66,13 @@ class Copilot:
         return self._require_session().asked(question)
 
     def record(self, candidate_answer: str) -> dict:
-        session = self._require_session()
-        feedback = session.record(candidate_answer)
-        payload = feedback.harness_dict()
-        turn, quote = getattr(session, "_last_answer_quote", (None, None))
-        if turn is not None and quote is not None:
-            payload.setdefault("evidence", []).insert(0, {"type": "answer", "turn": turn, "quote": quote})
-        return payload
+        return self._require_session().record(candidate_answer).harness_dict()
 
     def notes(self) -> dict:
         return self._require_session().notes().harness_dict()
 
     def report(self) -> dict:
-        session = self._require_session()
-        payload = session.report().harness_dict()
-        # Attach valid answer evidence from turns that contributed verified/contradicted claims.
-        answer_refs = [
-            {"type": "answer", "turn": t.turn, "quote": t.answer_quote}
-            for t in session.turns
-            if t.answer_quote and any(c.get("status") in {"verified", "contradicted"} for c in t.claims)
-        ]
-        if payload["verdict"] != "Inconclusive" and answer_refs:
-            payload["evidence"] = answer_refs[:3] + payload["evidence"]
-        for area in ("ownership", "understanding", "design_reasoning"):
-            skill = payload["skills"][area]
-            if skill["level"] is not None:
-                area_refs = [
-                    {"type": "answer", "turn": t.turn, "quote": t.answer_quote}
-                    for t in session.turns
-                    if t.area == area and t.answer_quote and any(c.get("status") == "verified" for c in t.claims)
-                ]
-                skill["evidence"] = area_refs[:2] + skill["evidence"]
-        return payload
+        return self._require_session().report().harness_dict()
 
     def rank(self, job_description, reports) -> dict:
         return rank_candidates(reports)

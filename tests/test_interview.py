@@ -602,3 +602,203 @@ def test_report_separates_understanding_from_ownership_and_harness_rank(tmp_path
     rank_res = harness_rank(Copilot(), [str(tmp_path / "r1"), str(tmp_path / "r2")], out_dir=str(tmp_path / "rank_out"))
     assert rank_res.exit_code == 0, rank_res.problems
     assert rank_res.valid is True
+
+
+def test_knowledgeable_non_author_on_ownership_question_remains_inconclusive(tmp_path):
+    from interviewer.interview.llm import AnswerEvaluationSchema, ExtractedClaimSchema, GeneratedQuestionSchema
+
+    class TechFactOnOwnershipModel:
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            payload = json.loads(data.split("\n", 1)[1].rsplit("\n", 1)[0])
+            cid = next(iter(payload["code_snippets"]), None)
+            if output is GeneratedQuestionSchema:
+                return GeneratedQuestionSchema(
+                    question=f"Turn {payload['turn_number']}: which part of {payload['project']} did you write?",
+                    reason="Probe ownership.",
+                    evidence_ids=[cid] if cid else [],
+                )
+            return AnswerEvaluationSchema(
+                answers_question="partial",
+                brief_rationale="Explains how the code works, without evidence of personal authorship.",
+                claims=[ExtractedClaimSchema(
+                    claim="PaymentService validates positive cents",
+                    status="verified",
+                    relevant_to_question=True,
+                    claim_kind="technical_fact",
+                    demonstrated_level=2,
+                    evidence_ids=[cid] if cid else [],
+                    reason="Code fact is accurate, but does not prove authorship.",
+                )],
+                needs_follow_up=False,
+                follow_up=None,
+            )
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot", model=TechFactOnOwnershipModel())
+    for _ in range(2):
+        s = copilot.suggest()
+        copilot.asked(s["question"])
+        copilot.record("PaymentService checks positive cents and calls Ledger.")
+
+    report = copilot.report()
+    assert report["verdict"] == "Inconclusive"
+    assert all(p["verdict"] == "Inconclusive" for p in report["projects"])
+
+
+def test_genuine_author_with_single_mistake_is_not_falsely_accused(tmp_path):
+    from interviewer.interview.llm import AnswerEvaluationSchema, ExtractedClaimSchema, GeneratedQuestionSchema
+
+    class AuthorWithMistakeModel:
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            payload = json.loads(data.split("\n", 1)[1].rsplit("\n", 1)[0])
+            cid = next(iter(payload["code_snippets"]), None)
+            if output is GeneratedQuestionSchema:
+                return GeneratedQuestionSchema(
+                    question=f"Turn {payload['turn_number']}: explain {payload['project']}?",
+                    reason="Probe.",
+                    evidence_ids=[cid] if cid else [],
+                )
+            self.calls += 1
+            if self.calls == 1:
+                return AnswerEvaluationSchema(
+                    answers_question="direct",
+                    brief_rationale="Explains original bug fix and commit rationale.",
+                    claims=[ExtractedClaimSchema(
+                        claim="Implemented integer paise validation after rounding bug",
+                        status="verified",
+                        relevant_to_question=True,
+                        claim_kind="ownership",
+                        demonstrated_level=3,
+                        evidence_ids=[cid] if cid else [],
+                        reason="Matches code and commit history.",
+                    )],
+                    needs_follow_up=False,
+                    follow_up=None,
+                )
+            return AnswerEvaluationSchema(
+                answers_question="direct",
+                brief_rationale="Misremembered a secondary constant.",
+                claims=[ExtractedClaimSchema(
+                    claim="Uses floating point dollars",
+                    status="contradicted",
+                    relevant_to_question=True,
+                    claim_kind="technical_fact",
+                    evidence_ids=[cid] if cid else [],
+                    reason="Code uses integer paise.",
+                )],
+                needs_follow_up=True,
+                follow_up="Double-check the currency type in Ledger.",
+            )
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot", model=AuthorWithMistakeModel())
+    for _ in range(2):
+        s = copilot.suggest()
+        copilot.asked(s["question"])
+        copilot.record("Answer.")
+
+    report = copilot.report()
+    assert report["verdict"] == "Inconclusive"
+    assert report["verdict"] != "Not Author"
+
+
+def test_level_4_extension_and_full_evidence_path_in_report(tmp_path):
+    from interviewer.interview.llm import AnswerEvaluationSchema, ExtractedClaimSchema, GeneratedQuestionSchema
+
+    class Level4Model:
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            payload = json.loads(data.split("\n", 1)[1].rsplit("\n", 1)[0])
+            cid = next(iter(payload["code_snippets"]), None)
+            if output is GeneratedQuestionSchema:
+                return GeneratedQuestionSchema(
+                    question=f"Turn {payload['turn_number']}: how would you extend {payload['project']} for concurrency?",
+                    reason="Probe Level 4 extension.",
+                    evidence_ids=[cid] if cid else [],
+                )
+            self.calls += 1
+            return AnswerEvaluationSchema(
+                answers_question="direct",
+                brief_rationale="Concrete Level 4 adaptation grounded in Ledger.",
+                claims=[ExtractedClaimSchema(
+                    claim="Add per-wallet lock and idempotency key in PaymentService",
+                    status="verified",
+                    relevant_to_question=True,
+                    claim_kind="ownership" if self.calls == 1 else "technical_fact",
+                    demonstrated_level=4,
+                    evidence_ids=[cid] if cid else [],
+                    reason="Valid extension under concurrent write constraints.",
+                )],
+                needs_follow_up=False,
+                follow_up=None,
+            )
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot", model=Level4Model())
+    for q in (
+        "How did you implement PaymentService in Campus Eats and how would you extend it for concurrency?",
+        "How would you extend Campus Eats REST basics and Java concurrency for 10x traffic?",
+    ):
+        copilot.suggest()
+        copilot.asked(q)
+        copilot.record("Add per-wallet lock and idempotency key in PaymentService and ApiServer.")
+
+    report = copilot.report()
+    assert report["verdict"] == "Author"
+    assert any(ev["type"] == "answer" for ev in report["evidence"])
+    assert any(ev["type"] == "code" for ev in report["evidence"])
+    assert report["skills"]["design_reasoning"]["level"] == 4
+    dr_ev = report["skills"]["design_reasoning"]["evidence"]
+    assert any(ev["type"] == "answer" for ev in dr_ev)
+    assert any(ev["type"] == "code" for ev in dr_ev)
+    assert any(jf["level"] == 4 for jf in report["job_fit"])
+
+
+def test_ranking_candidates_with_insufficient_evidence():
+    from interviewer.ranking import rank_candidates
+
+    author_report = {
+        "verdict": "Author",
+        "skills": {
+            "ownership": {"level": 3, "evidence": []},
+            "understanding": {"level": 3, "evidence": []},
+            "design_reasoning": {"level": 3, "evidence": []},
+        },
+        "job_fit": [{"requirement": "Java", "level": 3, "evidence": []}],
+    }
+    insufficient_report = {
+        "verdict": "Inconclusive",
+        "skills": {
+            "ownership": {"level": None, "evidence": []},
+            "understanding": {"level": None, "evidence": []},
+            "design_reasoning": {"level": None, "evidence": []},
+        },
+        "job_fit": [{"requirement": "Java", "level": None, "evidence": []}],
+    }
+    not_author_report = {
+        "verdict": "Not Author",
+        "skills": {
+            "ownership": {"level": 1, "evidence": []},
+            "understanding": {"level": 2, "evidence": []},
+            "design_reasoning": {"level": 1, "evidence": []},
+        },
+        "job_fit": [{"requirement": "Java", "level": 2, "evidence": []}],
+    }
+
+    r1 = rank_candidates([
+        {"candidate": "cand_not_author", "report": not_author_report},
+        {"candidate": "cand_insufficient", "report": insufficient_report},
+        {"candidate": "cand_author", "report": author_report},
+    ])
+    r2 = rank_candidates([
+        {"candidate": "cand_author", "report": author_report},
+        {"candidate": "cand_insufficient", "report": insufficient_report},
+        {"candidate": "cand_not_author", "report": not_author_report},
+    ])
+    assert r1 == r2
+    assert r1["ranking"][0]["candidate"] == "cand_author"
+    insuff_entry = next(x for x in r1["ranking"] if x["candidate"] == "cand_insufficient")
+    assert "Insufficient verified evidence" in insuff_entry["reason"]
+    assert "Inconclusive band" in insuff_entry["reason"]

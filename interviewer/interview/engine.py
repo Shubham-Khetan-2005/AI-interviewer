@@ -9,9 +9,9 @@ from ..preparation.engine import Preparation, QUESTION_BUDGET
 from ..preparation.retrieval import tokens
 from ..preparation.syntax import CodeChunk
 from .contracts import (
-    AnswerEvaluation, AnswerEvaluator, EvaluationContext, Feedback, GeneratedQuestion,
-    JobFitScore, NoteItem, Notes, ProjectVerdict, QuestionContext, QuestionGenerator,
-    Report, SkillScore, Suggestion,
+    AnswerEvaluation, AnswerEvaluator, AnswerRef, EvaluationContext, Feedback, GeneratedQuestion,
+    InterviewEvidence, JobFitScore, NoteItem, Notes, ProjectVerdict, QuestionContext,
+    QuestionGenerator, Report, SkillScore, Suggestion,
 )
 
 ALL_AREAS: tuple[Area, ...] = ("ownership", "understanding", "design_reasoning", "job_fit")
@@ -620,18 +620,17 @@ class InterviewSession:
             if slot.evidence_sufficient:
                 self.sufficient_areas.add(slot.area)
 
-        combined_evidence: list[dict | Evidence] = []
         quote = _answer_quote(candidate_answer)
+        turn_record.answer_quote = quote
+        feedback_evidence: list[InterviewEvidence] = []
         if quote is not None:
-            combined_evidence.append({"type": "answer", "turn": turn_record.turn, "quote": quote})
-        for ev in evaluation.evidence:
-            combined_evidence.append(ev)
+            feedback_evidence.append(AnswerRef(turn=turn_record.turn, quote=quote))
+        feedback_evidence.extend(evaluation.evidence)
 
-        # Build Feedback dict-safe evidence list using raw dict for answer ref + Evidence models.
         feedback = Feedback(
             assessment=_one_line(evaluation.assessment),
             follow_up=_one_line(evaluation.follow_up) if evaluation.follow_up else None,
-            evidence=[ev for ev in evaluation.evidence],
+            evidence=feedback_evidence,
         )
         turn_record.feedback = feedback
 
@@ -641,9 +640,6 @@ class InterviewSession:
         self.unclear_notes.extend(evaluation.unclear_notes)
 
         self.awaiting_record = False
-        # Attach answer evidence in the returned Feedback object via model_construct or custom dict?
-        # Let's return a Feedback-compatible object that includes the answer ref in harness_dict!
-        self._last_answer_quote = (turn_record.turn, quote)
         return feedback
 
     def notes(self) -> Notes:
@@ -655,90 +651,113 @@ class InterviewSession:
             unclear=list(self.unclear_notes),
         )
 
-    def _turn_counts(self, turns: list[TurnRecord]) -> tuple[int, int, int, list[Evidence]]:
-        verified_turns = 0
-        ownership_verified_turns = 0
-        contradicted_turns = 0
-        evidence: list[Evidence] = []
+    def _dedupe_evidence(self, turns: list[TurnRecord], *, include_statuses: set[str]) -> list[InterviewEvidence]:
+        evidence: list[InterviewEvidence] = []
         seen: set[tuple] = set()
         for t in turns:
-            has_verified = any(c.get("status") == "verified" and c.get("relevant_to_question", True) for c in t.claims)
-            has_contradicted = any(c.get("status") == "contradicted" for c in t.claims)
-            has_ownership_verified = has_verified and (
-                t.area == "ownership" or any(c.get("status") == "verified" and c.get("claim_kind") == "ownership" for c in t.claims)
+            if t.feedback is None:
+                continue
+            if not any(c.get("status") in include_statuses for c in t.claims):
+                continue
+            for ev in t.feedback.evidence:
+                key = (
+                    ev.type,
+                    getattr(ev, "repo", None),
+                    getattr(ev, "path", None),
+                    getattr(ev, "start_line", None),
+                    getattr(ev, "turn", None),
+                    getattr(ev, "quote", None),
+                )
+                if key not in seen:
+                    seen.add(key)
+                    evidence.append(ev)
+        return evidence
+
+    def _turn_counts(self, turns: list[TurnRecord]) -> tuple[int, int, int, list[InterviewEvidence]]:
+        verified_turns = 0
+        ownership_verified_claims = 0
+        contradicted_turns = 0
+        for t in turns:
+            has_verified = any(
+                c.get("status") == "verified" and c.get("relevant_to_question", True) and c.get("evidence_count", 0) > 0
+                for c in t.claims
             )
+            ownership_claims = sum(
+                1 for c in t.claims
+                if (
+                    c.get("status") == "verified"
+                    and c.get("relevant_to_question", True)
+                    and c.get("claim_kind") == "ownership"
+                    and c.get("evidence_count", 0) > 0
+                )
+            )
+            has_contradicted = any(c.get("status") == "contradicted" and c.get("evidence_count", 0) > 0 for c in t.claims)
             if has_verified:
                 verified_turns += 1
-                if has_ownership_verified:
-                    ownership_verified_turns += 1
+            ownership_verified_claims += ownership_claims
             if has_contradicted:
                 contradicted_turns += 1
-            if (has_verified or has_contradicted) and t.feedback is not None:
-                for ev in t.feedback.evidence:
-                    key = (ev.type, getattr(ev, "repo", None), getattr(ev, "path", None), getattr(ev, "start_line", None))
-                    if key not in seen:
-                        seen.add(key)
-                        evidence.append(ev)
-        return verified_turns, ownership_verified_turns, contradicted_turns, evidence
+        evidence = self._dedupe_evidence(turns, include_statuses={"verified", "contradicted"})
+        return verified_turns, ownership_verified_claims, contradicted_turns, evidence
 
-    def _derive_verdict(self, turns: list[TurnRecord]) -> tuple[str, float, list[Evidence]]:
-        verified_turns, ownership_verified, contradicted_turns, evidence = self._turn_counts(turns)
-        # Conservative Bayesian posterior over authorship: prior 0.50,
-        # +0.18 per verified ownership turn, +0.08 per other verified turn, -0.28 per contradicted turn.
-        posterior = 0.50 + 0.18 * ownership_verified + 0.08 * max(0, verified_turns - ownership_verified) - 0.28 * contradicted_turns
-        posterior = max(0.0, min(1.0, round(posterior, 4)))
-        # Asymmetric Bayes thresholds: L_FA=10.0, L_MC=4.0, L_INC=1.5 -> p_Author=0.625, p_NotAuthor=0.150.
-        if contradicted_turns >= 2 and posterior <= 0.150 and evidence:
-            return "Not Author", posterior, evidence
-        if verified_turns >= 2 and ownership_verified >= 1 and contradicted_turns == 0 and posterior >= 0.625 and evidence:
-            return "Author", posterior, evidence
-        return "Inconclusive", posterior, evidence
+    def _has_both_repo_and_answer(self, evidence: list[InterviewEvidence]) -> bool:
+        has_repo = any(ev.type in {"code", "commit", "build"} for ev in evidence)
+        has_answer = any(ev.type == "answer" for ev in evidence)
+        return has_repo and has_answer
 
-    def _skill_level(self, area: Area) -> tuple[int | None, list[Evidence]]:
-        area_turns = [t for t in self.turns if t.area == area]
-        verified_claims = [
-            c for t in area_turns for c in t.claims
-            if c.get("status") == "verified" and c.get("relevant_to_question", True)
+    def _derive_verdict(self, turns: list[TurnRecord]) -> tuple[str, list[InterviewEvidence]]:
+        verified_turns, ownership_claims, contradicted_turns, evidence = self._turn_counts(turns)
+        if not self._has_both_repo_and_answer(evidence):
+            return "Inconclusive", []
+        # Conservative evidence-based authorship rules:
+        # 1. Not Author requires >= 2 contradicted turns and 0 verified ownership claims.
+        # 2. Author requires >= 1 verified ownership claim, >= 2 verified turns, and 0 contradicted turns.
+        # 3. Any mixed, partial, or knowledge-only evidence remains Inconclusive.
+        if contradicted_turns >= 2 and ownership_claims == 0:
+            return "Not Author", evidence
+        if ownership_claims >= 1 and verified_turns >= 2 and contradicted_turns == 0:
+            return "Author", evidence
+        return "Inconclusive", []
+
+    def _level_from_claims(self, turns: list[TurnRecord]) -> tuple[int | None, list[InterviewEvidence]]:
+        levels = [
+            int(c["demonstrated_level"])
+            for t in turns
+            for c in t.claims
+            if (
+                c.get("status") == "verified"
+                and c.get("relevant_to_question", True)
+                and c.get("evidence_count", 0) > 0
+                and c.get("demonstrated_level") in {1, 2, 3, 4}
+            )
         ]
-        if not verified_claims:
+        if not levels:
             return None, []
-        ev: list[Evidence] = []
-        seen: set[tuple] = set()
-        for t in area_turns:
-            if any(c.get("status") == "verified" for c in t.claims) and t.feedback is not None:
-                for e in t.feedback.evidence:
-                    key = (e.type, getattr(e, "repo", None), getattr(e, "path", None), getattr(e, "start_line", None))
-                    if key not in seen:
-                        seen.add(key)
-                        ev.append(e)
-        if not ev:
+        ev = self._dedupe_evidence(turns, include_statuses={"verified"})
+        if not self._has_both_repo_and_answer(ev):
             return None, []
-        if len(verified_claims) >= 3:
-            level = 3 if area == "design_reasoning" else 2
-        elif len(verified_claims) >= 2 and area == "design_reasoning":
-            level = 3
-        else:
-            level = 2 if area != "ownership" else 1
-        return level, ev
+        return max(levels), ev
+
+    def _skill_level(self, area: Area) -> tuple[int | None, list[InterviewEvidence]]:
+        area_turns = [t for t in self.turns if t.area == area]
+        return self._level_from_claims(area_turns)
 
     def report(self) -> Report:
         if self.awaiting_record:
             raise RuntimeError("Cannot call report() between asked() and record().")
         self.completed = True
 
-        verdict, posterior, overall_evidence = self._derive_verdict(self.turns)
-        if verdict == "Inconclusive":
-            overall_evidence = overall_evidence if overall_evidence else []
+        verdict, overall_evidence = self._derive_verdict(self.turns)
 
         projects: list[ProjectVerdict] = []
         for p in self.preparation.brief.projects:
             p_turns = [t for t in self.turns if t.project == p.name]
-            p_verdict, _, p_ev = self._derive_verdict(p_turns)
+            p_verdict, p_ev = self._derive_verdict(p_turns)
             projects.append(ProjectVerdict(
                 name=p.name,
                 repo=p.repo,
                 verdict=p_verdict,
-                evidence=p_ev if p_verdict != "Inconclusive" else [],
+                evidence=p_ev,
             ))
 
         skills = {}
@@ -748,53 +767,42 @@ class InterviewSession:
 
         job_fit: list[JobFitScore] = []
         for req in self.preparation.requirements:
-            req_turns = [
-                t for t in self.turns
-                if req.id in t.requirement_ids and any(
-                    c.get("status") == "verified" and c.get("relevant_to_question", True) for c in t.claims
-                )
-            ]
-            req_ev: list[Evidence] = []
-            for t in req_turns:
-                if t.feedback is not None:
-                    req_ev.extend(t.feedback.evidence)
-            if req_turns and req_ev:
-                job_fit.append(JobFitScore(requirement=req.label, level=2, evidence=req_ev))
-            else:
-                job_fit.append(JobFitScore(requirement=req.label, level=None, evidence=[]))
+            req_turns = [t for t in self.turns if req.id in t.requirement_ids]
+            lvl, req_ev = self._level_from_claims(req_turns)
+            job_fit.append(JobFitScore(requirement=req.label, level=lvl, evidence=req_ev))
 
-        verified_turns, ownership_verified, contradicted_turns, _ = self._turn_counts(self.turns)
+        verified_turns, ownership_claims, contradicted_turns, _ = self._turn_counts(self.turns)
         heuristics = [
             {
-                "name": "authorship_posterior_author_threshold",
-                "raw_value": posterior,
-                "threshold": 0.625,
-                "verdict": f"posterior {posterior} -> {verdict}",
-                "source": "Asymmetric Bayes rule (L_FA=10.0, L_MC=4.0, L_INC=1.5; 1 - 1.5/4.0 = 0.625)",
+                "name": "min_verified_ownership_claims_for_author",
+                "raw_value": ownership_claims,
+                "threshold": 1,
+                "verdict": f"ownership_claims={ownership_claims} -> {verdict}",
+                "source": "Conservative ownership rule: technical knowledge alone does not prove authorship",
             },
             {
-                "name": "authorship_posterior_not_author_threshold",
-                "raw_value": posterior,
-                "threshold": 0.150,
-                "verdict": f"contradicted_turns={contradicted_turns}, verdict={verdict}",
-                "source": "Asymmetric Bayes rule (L_INC/L_FA = 1.5/10.0 = 0.150)",
-            },
-            {
-                "name": "minimum_verified_turns_for_author",
+                "name": "min_verified_turns_for_author",
                 "raw_value": verified_turns,
                 "threshold": 2,
-                "verdict": f"ownership_verified={ownership_verified}, total_verified={verified_turns}",
-                "source": "Minimum-evidence guard preventing single-turn or pure-understanding Author verdicts",
+                "verdict": f"verified_turns={verified_turns} -> {verdict}",
+                "source": "Minimum-evidence guard preventing single-turn Author verdicts",
+            },
+            {
+                "name": "min_contradicted_turns_for_not_author",
+                "raw_value": contradicted_turns,
+                "threshold": 2,
+                "verdict": f"contradicted_turns={contradicted_turns}, ownership_claims={ownership_claims} -> {verdict}",
+                "source": "Asymmetric risk guard: false accusations cost more than missed cheaters",
             },
         ]
         summary = (
             f"Recorded {self.questions_asked} turn(s) in {self.mode} mode: "
-            f"{verified_turns} turn(s) with verified relevant claims, {ownership_verified} ownership-verified, "
-            f"{contradicted_turns} contradicted. Verdict: {verdict} (posterior={posterior})."
+            f"{verified_turns} turn(s) with verified relevant claims, {ownership_claims} verified ownership claim(s), "
+            f"{contradicted_turns} contradicted turn(s). Verdict: {verdict}."
         )
         return Report(
             verdict=verdict,
-            evidence=overall_evidence if verdict != "Inconclusive" else [],
+            evidence=overall_evidence,
             summary=summary,
             projects=projects,
             skills=skills,

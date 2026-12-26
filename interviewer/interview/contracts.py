@@ -1,13 +1,22 @@
 """Contracts and pluggable interfaces for the Phase 2 interview engine."""
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
-from ..preparation.contracts import Area, Code, Evidence, Mode
+from ..preparation.contracts import Area, BuildRef, Code, CommitRef, Evidence, Mode, TextRef
 from ..preparation.syntax import CodeChunk
 
 Verdict = Literal["Author", "Not Author", "Inconclusive"]
+
+
+class AnswerRef(BaseModel):
+    type: Literal["answer"] = "answer"
+    turn: int
+    quote: str
+
+
+InterviewEvidence = Annotated[Code | CommitRef | BuildRef | TextRef | AnswerRef, Field(discriminator="type")]
 
 
 class Suggestion(BaseModel):
@@ -26,7 +35,7 @@ class Suggestion(BaseModel):
 class Feedback(BaseModel):
     assessment: str
     follow_up: str | None = None
-    evidence: list[Evidence] = Field(default_factory=list)
+    evidence: list[InterviewEvidence] = Field(default_factory=list)
 
     def harness_dict(self) -> dict:
         payload = self.model_dump(mode="json", exclude_none=True)
@@ -36,7 +45,7 @@ class Feedback(BaseModel):
 
 class NoteItem(BaseModel):
     text: str
-    evidence: list[Evidence] = Field(default_factory=list)
+    evidence: list[InterviewEvidence] = Field(default_factory=list)
 
 
 class Notes(BaseModel):
@@ -52,23 +61,23 @@ class ProjectVerdict(BaseModel):
     name: str
     repo: str | None
     verdict: Verdict = "Inconclusive"
-    evidence: list[Evidence] = Field(default_factory=list)
+    evidence: list[InterviewEvidence] = Field(default_factory=list)
 
 
 class SkillScore(BaseModel):
     level: int | None = None
-    evidence: list[Evidence] = Field(default_factory=list)
+    evidence: list[InterviewEvidence] = Field(default_factory=list)
 
 
 class JobFitScore(BaseModel):
     requirement: str
     level: int | None = None
-    evidence: list[Evidence] = Field(default_factory=list)
+    evidence: list[InterviewEvidence] = Field(default_factory=list)
 
 
 class Report(BaseModel):
     verdict: Verdict = "Inconclusive"
-    evidence: list[Evidence] = Field(default_factory=list)
+    evidence: list[InterviewEvidence] = Field(default_factory=list)
     summary: str
     projects: list[ProjectVerdict] = Field(default_factory=list)
     skills: dict[Literal["ownership", "understanding", "design_reasoning"], SkillScore]

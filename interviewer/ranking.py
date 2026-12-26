@@ -90,6 +90,8 @@ def rank_candidates(reports: list[dict]) -> dict:
             f"(ownership={item.ownership:.2f}, job_fit={item.job_fit_mean:.2f}, "
             f"understanding={item.understanding:.2f}, design={item.design_reasoning:.2f})."
         )
+        if item.tech_score == 0.0:
+            reason += " Insufficient verified evidence."
         if item.verdict == "Inconclusive":
             reason += f" Inconclusive band [{item.low:.3f}, {item.high:.3f}]"
             if overlaps:
