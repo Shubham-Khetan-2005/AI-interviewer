@@ -1139,3 +1139,86 @@ def test_reference_qa_precompute_custom_question_and_injection_guard(tmp_path):
     assert inj_res.needs_follow_up is True
     assert inj_res.claims[0]["status"] == "unclear"
     assert inj_res.claims[0]["claim_kind"] != "ownership"
+
+
+def test_followup_cap_does_not_mark_sufficient_and_ai_only_continues(tmp_path):
+    from interviewer.interview.contracts import EvaluationContext
+    from interviewer.interview.llm import ReferenceAnswerEvaluator, ReferenceEvaluationSchema
+
+    class AlwaysUnclearModel:
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            return ReferenceEvaluationSchema(
+                candidate_quote="it works fine",
+                evidence_id="C1",
+                code_observation="Too vague.",
+                verdict="unclear",
+                is_ownership_evidence=False,
+                level=0,
+                matched_point="Vague answer",
+                follow_up="Which exact method handles this?",
+                reason="No concrete technical detail.",
+            )
+
+    copilot = _start_copilot(
+        tmp_path, CANDIDATE_02, "ai_only",
+        answer_evaluator=ReferenceAnswerEvaluator(AlwaysUnclearModel()),
+        precompute_slots=0,
+    )
+    asked = 0
+    for _ in range(10):
+        s = copilot.suggest()
+        if s["question"] is None:
+            break
+        asked += 1
+        copilot.asked(s["question"])
+        copilot.record("It works fine.")
+    # Because no area ever got genuine sufficient evidence, ai_only must use the full 10-question budget!
+    assert asked == 10
+    assert len(copilot.session.sufficient_areas) == 0
+
+
+def test_currency_contradiction_regression_coerced_to_contradicted(tmp_path):
+    from interviewer.interview.contracts import EvaluationContext
+    from interviewer.interview.llm import ReferenceAnswerEvaluator, ReferenceEvaluationSchema
+
+    class InconsistentCurrencyModel:
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            return ReferenceEvaluationSchema(
+                candidate_quote="stores prices and payments as floating-point dollars",
+                evidence_id="C1",
+                code_observation="MenuItem stores pricePaise as int, not floating-point dollars.",
+                verdict="correct",  # Model slipped and marked 'correct' despite contradiction in observation!
+                is_ownership_evidence=False,
+                level=2,
+                matched_point="Currency storage unit",
+                follow_up="",
+                reason="Contradicts integer paise storage.",
+            )
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot")
+    chunks = copilot.session._citable_chunks("campus-eats", "MenuItem pricePaise", limit=3)
+    res = ReferenceAnswerEvaluator(InconsistentCurrencyModel()).evaluate(EvaluationContext(
+        turn=1, question="What currency unit does Campus Eats use?",
+        answer="It stores prices and payments as floating-point dollars.",
+        area="understanding", project="Campus Eats", repo="campus-eats",
+        requirement_ids=[], code_chunks=chunks,
+    ))
+    assert res.verified_notes == []
+    assert len(res.contradicted_notes) == 1
+    assert res.claims[0]["status"] == "contradicted"
+    assert res.needs_follow_up is True
+
+
+def test_coherent_interview_passes_official_validator(tmp_path):
+    from bench.interview_t4 import run_coherent_interview
+
+    res = run_coherent_interview(
+        Copilot(),
+        CANDIDATE_02,
+        tmp_path / "coherent_out",
+        "copilot",
+        max_turns=6,
+    )
+    assert res["exit_code"] == 0, res["problems"]
+    assert res["valid"] is True
+    assert res["problems"] == []

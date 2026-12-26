@@ -702,7 +702,8 @@ class ReferenceAnswerEvaluator:
             elif is_bare_authorship or is_perf_claim:
                 verdict = "unclear"
             elif has_contradiction_text:
-                verdict = "unclear"
+                # If explanation/observation explicitly states a contradiction against cited code, mark contradicted.
+                verdict = "contradicted"
         elif verdict == "contradicted":
             if not ev or not quote_valid or not has_tech_overlap:
                 verdict = "unclear"
@@ -716,7 +717,9 @@ class ReferenceAnswerEvaluator:
         )
         claim_kind = "ownership" if is_ownership else "technical_fact"
         follow_up = _one_line(raw.follow_up) if raw.follow_up else None
-        if follow_up == "":
+        if follow_up and len(follow_up) >= 10:
+            follow_up = follow_up if follow_up.endswith("?") else follow_up.rstrip(".") + "?"
+        else:
             follow_up = None
 
         verified_notes: list[NoteItem] = []
@@ -742,7 +745,8 @@ class ReferenceAnswerEvaluator:
                 "candidate_quote": quote,
                 "code_observation": _one_line(raw.code_observation),
             })
-            needs_follow_up = (verdict == "partially_correct")
+            # Award appropriate credit for correct answers; follow up on partial only when a real question is given.
+            needs_follow_up = (verdict == "partially_correct" and follow_up is not None)
             evidence_sufficient = not needs_follow_up
             assessment = (
                 f"{'Verified' if verdict == 'correct' else 'Partially verified'} against code: "

@@ -17,7 +17,7 @@ class Copilot:
         question_generator: QuestionGenerator | None = None,
         answer_evaluator: AnswerEvaluator | None = None,
         llm_timeout_seconds: float = 14.0,
-        precompute_slots: int = 3,
+        precompute_slots: int = 10,
     ):
         self.engine = PreparationEngine(allow_python_fallback=allow_python_fallback)
         self.model = model

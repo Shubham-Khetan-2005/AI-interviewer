@@ -29,6 +29,20 @@ def _one_line(text: str) -> str:
     return " ".join(text.replace("\r", " ").replace("\n", " ").split())
 
 
+_INTERNAL_ID_RE = re.compile(r"\b(?:R\d+|C[1-5])\b[:\s-]*")
+
+
+def _clean_question(text: str | None) -> str | None:
+    if not text:
+        return None
+    cleaned = _one_line(_INTERNAL_ID_RE.sub("", text)).strip(" -:")
+    if len(cleaned) < 10:
+        return None
+    if not cleaned.endswith("?"):
+        cleaned = cleaned.rstrip(".") + "?"
+    return cleaned
+
+
 def _normalize_question(text: str) -> str:
     return _one_line(text).casefold()
 
@@ -93,7 +107,7 @@ class DeterministicQuestionGenerator:
                 )
             reason = _one_line(f"Evaluate {context.area} and trade-off awareness in {project_label}.")
         else:
-            req_text = ", ".join(context.requirement_ids) if context.requirement_ids else "the job requirements"
+            req_text = ", ".join(context.requirements) if context.requirements else "the job requirements"
             if location:
                 question = _one_line(
                     f"How does {location} in {project_label} satisfy {req_text}, and how would you adapt it for production?"
@@ -197,6 +211,7 @@ class PlanSlot:
     asked_count: int = 0
     evidence_sufficient: bool = False
     needs_follow_up: bool = False
+    exhausted: bool = False
     follow_ups: int = 0
 
 
@@ -229,6 +244,7 @@ class InterviewSession:
 
         self.asked_normalized: set[str] = set()
         self.used_chunk_ids: set[str] = set()
+        self.used_paths: set[str] = set()
         self.covered_areas: set[Area] = set()
         self.sufficient_areas: set[Area] = set()
         self.covered_projects: set[str] = set()
@@ -294,16 +310,19 @@ class InterviewSession:
         prefer_unused: bool = True,
         seed_chunks: list[CodeChunk] | None = None,
     ) -> list[CodeChunk]:
-        hits = self.preparation.index.search(query, repo=repo, limit=max(limit * 4, 12))
+        hits = self.preparation.index.search(query, repo=repo, limit=max(limit * 5, 15))
         citable: list[tuple[CodeChunk, float]] = []
-        seen: set[str] = set()
         for chunk, score in hits:
             prepared_repo = self.preparation.repositories.get(chunk.citation.repo)
             if prepared_repo is None or prepared_repo.repository.reference != "main":
                 continue
-            novelty_penalty = 1.5 if (prefer_unused and chunk.id in self.used_chunk_ids) else 0.0
+            novelty_penalty = 0.0
+            if prefer_unused:
+                if chunk.id in self.used_chunk_ids:
+                    novelty_penalty += 2.5
+                elif chunk.citation.path in self.used_paths:
+                    novelty_penalty += 2.0
             citable.append((chunk, score - novelty_penalty))
-            seen.add(chunk.id)
         # Keep non-test implementation code prioritized, preserving BM25 relevance (-adjusted_score).
         citable.sort(key=lambda item: (
             _is_test_path(item[0].citation.path),
@@ -325,35 +344,44 @@ class InterviewSession:
         if self.questions_asked < MIN_AI_ONLY_TURNS:
             return False
         all_areas_sufficient = all(area in self.sufficient_areas for area in ALL_AREAS)
-        all_slots_resolved = all(
-            slot.evidence_sufficient or (slot.asked_count > 0 and slot.follow_ups >= 2)
-            for slot in self.slots
-        )
-        return all_areas_sufficient and all_slots_resolved
+        if not all_areas_sufficient:
+            return False
+        citable_projects = {p.name for p in self.preparation.brief.projects if p.repo}
+        if citable_projects and not citable_projects.issubset(self.covered_projects):
+            return False
+        # Do not stop early if any active slot still has an unresolved follow-up within cap.
+        if any(s.needs_follow_up and not s.exhausted and s.follow_ups < 2 for s in self.slots):
+            return False
+        return True
 
     def _next_slot_index(self) -> int | None:
-        # First prefer follow-up on the most recent turn if evaluation requested one and cap < 2.
+        # 1. Follow up on the most recent turn only when genuinely needed and not capped.
         if self.turns and self.pending_slot_index is not None:
             last_turn = self.turns[-1]
             slot = self.slots[self.pending_slot_index] if 0 <= self.pending_slot_index < len(self.slots) else None
             if (
                 slot is not None
+                and not slot.exhausted
                 and slot.needs_follow_up
                 and (last_turn.feedback is not None and last_turn.feedback.follow_up is not None)
                 and slot.follow_ups < 2
             ):
                 return self.pending_slot_index
-        # Next pick unasked slots in areas without sufficient evidence yet.
+        # 2. Prioritize unasked slots in areas without sufficient evidence yet.
         for idx, slot in enumerate(self.slots):
             if slot.asked_count == 0 and slot.area not in self.sufficient_areas:
                 return idx
-        # Next pick any remaining unasked slot.
+        # 3. Prioritize unasked slots on unexplored projects.
+        for idx, slot in enumerate(self.slots):
+            if slot.asked_count == 0 and slot.project and slot.project not in self.covered_projects:
+                return idx
+        # 4. Any remaining unasked slot (covering JD requirements / secondary topics).
         for idx, slot in enumerate(self.slots):
             if slot.asked_count == 0:
                 return idx
-        # Finally revisit slots that were asked but lack sufficient evidence (within follow-up cap).
+        # 5. Revisit slots that lack sufficient evidence and have not hit the follow-up cap.
         for idx, slot in enumerate(self.slots):
-            if not slot.evidence_sufficient and slot.follow_ups < 2:
+            if not slot.evidence_sufficient and not slot.exhausted and slot.follow_ups < 2:
                 return idx
         return None
 
@@ -383,17 +411,20 @@ class InterviewSession:
 
         slot_idx = self._next_slot_index()
         if slot_idx is None:
-            if self.mode == "ai_only":
+            if self.mode == "ai_only" and self._should_stop_ai_only():
                 suggestion = Suggestion(
                     question=None,
-                    reason="All planned interview topics have been covered.",
+                    reason="Sufficient evidence collected across all skill areas and projects.",
                 )
                 self.pending_suggestion = suggestion
                 return suggestion
-            # In copilot mode, synthesize a targeted follow-up if budget remains and areas/projects remain.
-            uncovered_area = next((a for a in ALL_AREAS if a not in self.covered_areas), "design_reasoning")
-            project_name = self.preparation.brief.projects[0].name if self.preparation.brief.projects else None
-            slot = PlanSlot(area=uncovered_area, focus=f"Deepen {uncovered_area}", project=project_name)
+            # Synthesize a targeted slot on an area/project still lacking sufficient evidence.
+            uncovered_area = next((a for a in ALL_AREAS if a not in self.sufficient_areas), "design_reasoning")
+            unexplored_proj = next(
+                (p.name for p in self.preparation.brief.projects if p.repo and p.name not in self.covered_projects),
+                self.preparation.brief.projects[0].name if self.preparation.brief.projects else None,
+            )
+            slot = PlanSlot(area=uncovered_area, focus=f"Probe {uncovered_area} on another module", project=unexplored_proj)
             self.slots.append(slot)
             slot_idx = len(self.slots) - 1
 
@@ -463,8 +494,8 @@ class InterviewSession:
                 generated = self.question_generator.generate(ctx)
                 if generated.used_fallback:
                     self.fallback_count += 1
-            q_text = _one_line(generated.question)
-            if _normalize_question(q_text) not in self.asked_normalized:
+            q_text = _clean_question(generated.question)
+            if q_text and _normalize_question(q_text) not in self.asked_normalized:
                 suggestion = Suggestion(
                     question=q_text,
                     reason=_one_line(generated.reason),
@@ -478,8 +509,18 @@ class InterviewSession:
                 self.pending_expected_points = tuple(generated.expected_points)
                 return suggestion
 
+        # Try any unused precomputed question from the prepared bank before deterministic fallback.
+        for pre_idx, (pre_sugg, pre_chunks, pre_points) in list(self.precomputed.items()):
+            if pre_sugg.question and _normalize_question(pre_sugg.question) not in self.asked_normalized:
+                self.precomputed.pop(pre_idx)
+                self.pending_suggestion = pre_sugg
+                self.pending_slot_index = pre_idx
+                self.pending_chunks = pre_chunks
+                self.pending_expected_points = pre_points
+                return pre_sugg
+
         fb = fallback_gen.generate(ctx)
-        fb_text = _one_line(fb.question)
+        fb_text = _clean_question(fb.question) or _one_line(fb.question)
         if _normalize_question(fb_text) not in self.asked_normalized:
             self.fallback_count += 1
             suggestion = Suggestion(
@@ -495,63 +536,82 @@ class InterviewSession:
             self.pending_expected_points = ()
             return suggestion
 
+        # Final guaranteed non-redundant fallback while budget remains.
+        fallback_q = f"Turn {self.questions_asked + 1}: what concrete edge case or trade-off in {slot.project or 'this project'} matters most for {slot.area}?"
         suggestion = Suggestion(
-            question=None,
-            reason="No non-redundant question could be generated for the remaining topics.",
+            question=fallback_q,
+            reason=f"Continue probing {slot.area} within remaining {self.remaining_budget}-question budget.",
+            area=slot.area,
+            project=slot.project,
+            evidence=list(evidence),
         )
         self.pending_suggestion = suggestion
+        self.pending_slot_index = slot_idx
+        self.pending_chunks = chunks
+        self.pending_expected_points = ()
         return suggestion
 
-    def precompute_top_slots(self, max_slots: int = 3, *, deadline_seconds: float = 45.0) -> int:
+    def precompute_top_slots(self, max_slots: int = 10, *, deadline_seconds: float = 45.0) -> int:
         if max_slots <= 0:
             return 0
         deadline = monotonic() + deadline_seconds
         count = 0
-        for idx, slot in enumerate(self.slots):
-            if count >= max_slots or monotonic() >= deadline:
-                break
-            if idx in self.precomputed or slot.asked_count > 0:
-                continue
-            repo = self._repo_for_project(slot.project)
-            query = " ".join(part for part in [slot.focus, slot.project or "", *slot.requirement_ids] if part)
-            chunks = self._citable_chunks(repo, query, limit=3, prefer_unused=True)
-            evidence: list[Evidence] = [c.citation for c in chunks[:2]] or list(slot.evidence[:2])
-            project_brief = next((p for p in self.preparation.brief.projects if p.name == slot.project), None)
-            open_claims = tuple(c.claim for c in project_brief.claims if c.status == "unverifiable") if project_brief else ()
-            req_labels = tuple(
-                r.label for r in self.preparation.requirements
-                if not slot.requirement_ids or r.id in slot.requirement_ids
-            )
-            ctx = QuestionContext(
-                turn_number=count + 1,
-                remaining_budget=self.budget - count,
-                mode=self.mode,
-                area=slot.area,
-                project=slot.project,
-                repo=repo,
-                focus=slot.focus,
-                requirement_ids=list(slot.requirement_ids),
-                code_chunks=chunks,
-                evidence=evidence,
-                asked_questions=(),
-                project_overview=project_brief.overview if project_brief else None,
-                project_build_status=project_brief.build_status if project_brief else None,
-                open_claims=open_claims,
-                requirements=req_labels,
-                timeout_seconds=min(12.0, max(1.0, deadline - monotonic())),
-            )
-            generated = self.question_generator.generate(ctx)
-            if generated.used_fallback:
-                continue
-            sugg = Suggestion(
-                question=_one_line(generated.question),
-                reason=_one_line(generated.reason),
-                area=generated.area,
-                project=generated.project,
-                evidence=list(generated.evidence),
-            )
-            self.precomputed[idx] = (sugg, chunks, tuple(generated.expected_points))
-            count += 1
+        pre_questions: list[str] = []
+        saved_paths = set(self.used_paths)
+        try:
+            for idx, slot in enumerate(self.slots):
+                if count >= max_slots or monotonic() >= deadline:
+                    break
+                if idx in self.precomputed or slot.asked_count > 0:
+                    continue
+                repo = self._repo_for_project(slot.project)
+                query = " ".join(part for part in [slot.focus, slot.project or "", *slot.requirement_ids] if part)
+                chunks = self._citable_chunks(repo, query, limit=3, prefer_unused=True)
+                for ch in chunks:
+                    self.used_paths.add(ch.citation.path)
+                evidence: list[Evidence] = [c.citation for c in chunks[:2]] or list(slot.evidence[:2])
+                project_brief = next((p for p in self.preparation.brief.projects if p.name == slot.project), None)
+                open_claims = tuple(c.claim for c in project_brief.claims if c.status == "unverifiable") if project_brief else ()
+                req_labels = tuple(
+                    r.label for r in self.preparation.requirements
+                    if not slot.requirement_ids or r.id in slot.requirement_ids
+                )
+                ctx = QuestionContext(
+                    turn_number=count + 1,
+                    remaining_budget=self.budget - count,
+                    mode=self.mode,
+                    area=slot.area,
+                    project=slot.project,
+                    repo=repo,
+                    focus=slot.focus,
+                    requirement_ids=list(slot.requirement_ids),
+                    code_chunks=chunks,
+                    evidence=evidence,
+                    asked_questions=tuple(pre_questions[-5:]),
+                    project_overview=project_brief.overview if project_brief else None,
+                    project_build_status=project_brief.build_status if project_brief else None,
+                    open_claims=open_claims,
+                    requirements=req_labels,
+                    timeout_seconds=min(12.0, max(1.0, deadline - monotonic())),
+                )
+                generated = self.question_generator.generate(ctx)
+                if generated.used_fallback:
+                    continue
+                cleaned_q = _clean_question(generated.question)
+                if not cleaned_q or _normalize_question(cleaned_q) in {_normalize_question(q) for q in pre_questions}:
+                    continue
+                pre_questions.append(cleaned_q)
+                sugg = Suggestion(
+                    question=cleaned_q,
+                    reason=_one_line(generated.reason),
+                    area=generated.area,
+                    project=generated.project,
+                    evidence=list(generated.evidence),
+                )
+                self.precomputed[idx] = (sugg, chunks, tuple(generated.expected_points))
+                count += 1
+        finally:
+            self.used_paths = saved_paths
         return count
 
     def _classify_custom_question(self, question: str) -> tuple[Area, str | None, list[str], list[CodeChunk]]:
@@ -639,6 +699,7 @@ class InterviewSession:
         self.covered_requirements.update(req_ids)
         for chunk in chunks:
             self.used_chunk_ids.add(chunk.id)
+            self.used_paths.add(chunk.citation.path)
 
         # Update slot asked_count / follow_ups without prematurely marking evidence_sufficient.
         if was_suggested and self.pending_slot_index is not None and 0 <= self.pending_slot_index < len(self.slots):
@@ -721,7 +782,10 @@ class InterviewSession:
         if active_idx is not None and 0 <= active_idx < len(self.slots):
             slot = self.slots[active_idx]
             slot.needs_follow_up = evaluation.needs_follow_up
-            slot.evidence_sufficient = evaluation.evidence_sufficient or (slot.follow_ups >= 2)
+            # Follow-up cap marks slot exhausted so we move on, NEVER falsely marking evidence_sufficient!
+            slot.evidence_sufficient = evaluation.evidence_sufficient
+            if slot.follow_ups >= 2:
+                slot.exhausted = True
             if slot.evidence_sufficient:
                 self.sufficient_areas.add(slot.area)
 
