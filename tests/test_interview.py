@@ -90,7 +90,7 @@ def test_custom_interviewer_question_adapts_coverage_and_evidence(tmp_path):
 
     copilot.record("We separated HTTP routing in ApiServer from ledger updates in PaymentService.")
     assert "design_reasoning" in copilot.session.covered_areas
-    assert any(slot.area == "design_reasoning" and slot.covered for slot in copilot.session.slots)
+    assert any(slot.area == "design_reasoning" and slot.asked_count > 0 for slot in copilot.session.slots)
     next_suggestion = copilot.suggest()
     assert next_suggestion["question"] is not None
     assert next_suggestion["question"] != custom_q
@@ -235,3 +235,136 @@ def test_official_harness_repro_two_runs_identical(tmp_path):
     t1 = json.loads((out1 / "transcript.json").read_text())["calls"]
     t2 = json.loads((out2 / "transcript.json").read_text())["calls"]
     assert [(c["method"], c["result"]) for c in t1] == [(c["method"], c["result"]) for c in t2]
+
+
+def test_bm25_relevance_order_is_preserved_in_chunk_selection(tmp_path):
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot")
+    hits = copilot.preparation.index.search("PaymentService refund debit", repo="campus-eats", limit=3)
+    selected = copilot.session._citable_chunks("campus-eats", "PaymentService refund debit", limit=3)
+    assert hits and selected
+    non_test_hits = [c for c, _ in hits if "test" not in c.citation.path.casefold()]
+    if non_test_hits:
+        assert selected[0].id == non_test_hits[0].id
+
+
+def test_concise_technical_answer_is_evaluated_fairly(tmp_path):
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot")
+    s1 = copilot.suggest()
+    copilot.asked(s1["question"])
+    f1 = copilot.record("ApiServer routes HTTP requests")
+    assert f1["follow_up"] is None
+    assert copilot.session.slots[0].evidence_sufficient is True
+
+
+def test_asked_vs_sufficient_evidence_prevents_premature_ai_only_stop(tmp_path):
+    copilot = _start_copilot(tmp_path, CANDIDATE_01, "ai_only")
+    for _ in range(5):
+        s = copilot.suggest()
+        assert s["question"] is not None
+        copilot.asked(s["question"])
+        copilot.record("")  # Empty answer: asked, but NOT sufficient evidence.
+    assert len(copilot.session.sufficient_areas) == 0
+    assert copilot.suggest()["question"] is not None
+
+
+def test_llm_question_and_evaluation_with_citation_validation_and_adaptive_followup(tmp_path):
+    from interviewer.inference import InferenceError
+    from interviewer.interview.llm import AnswerEvaluationSchema, ExtractedClaimSchema, GeneratedQuestionSchema
+
+    class MockLocalModel:
+        def __init__(self):
+            self.q_calls = 0
+            self.e_calls = 0
+            self.last_data = None
+
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            self.last_data = data
+            assert "<untrusted_data_" in data
+            if output is GeneratedQuestionSchema:
+                self.q_calls += 1
+                payload = json.loads(data.split("\n", 1)[1].rsplit("\n", 1)[0])
+                valid_id = next(iter(payload["code_snippets"]), "missing-id")
+                return GeneratedQuestionSchema(
+                    question=f"Turn {payload['turn_number']}: how does {payload['project']} handle errors here?",
+                    reason="Probe concrete error handling in retrieved code.",
+                    evidence_ids=[valid_id, "hallucinated-id-999"],
+                )
+            if output is AnswerEvaluationSchema:
+                self.e_calls += 1
+                payload = json.loads(data.split("\n", 1)[1].rsplit("\n", 1)[0])
+                valid_id = next(iter(payload["code_snippets"]), "missing-id")
+                if self.e_calls == 1:
+                    return AnswerEvaluationSchema(
+                        assessment="Candidate gave a vague answer without naming the storage mechanism.",
+                        claims=[
+                            ExtractedClaimSchema(
+                                claim="Uses a database",
+                                status="verified",
+                                evidence_ids=["hallucinated-id"],  # Must be downgraded to unclear!
+                                reason="No valid snippet cited.",
+                            ),
+                        ],
+                        needs_follow_up=True,
+                        follow_up="Which exact file and table schema stores the records?",
+                    )
+                return AnswerEvaluationSchema(
+                    assessment="Candidate accurately explained the implementation.",
+                    claims=[
+                        ExtractedClaimSchema(
+                            claim="Uses SQLite schema in repository",
+                            status="verified",
+                            evidence_ids=[valid_id],
+                            reason="Matches retrieved code snippet.",
+                        ),
+                        ExtractedClaimSchema(
+                            claim="Claims it uses MongoDB",
+                            status="contradicted",
+                            evidence_ids=[valid_id],
+                            reason="Code uses SQLite, not MongoDB.",
+                        ),
+                    ],
+                    needs_follow_up=False,
+                    follow_up=None,
+                )
+            raise AssertionError(f"Unexpected schema {output}")
+
+    model = MockLocalModel()
+    copilot = _start_copilot(tmp_path, CANDIDATE_01, "copilot", model=model)
+    s1 = copilot.suggest()
+    assert model.q_calls == 1
+    assert all(ev["type"] == "code" for ev in s1.get("evidence", []))
+
+    copilot.asked(s1["question"])
+    f1 = copilot.record("It uses a database.")
+    assert model.e_calls == 1
+    assert f1["follow_up"] == "Which exact file and table schema stores the records?"
+    notes1 = copilot.notes()
+    # Hallucinated ID claim must be in unclear, NOT verified!
+    assert len(notes1["verified"]) == 0
+    assert any("Uses a database" in item["text"] for item in notes1["unclear"])
+
+    # Next suggest() should adapt to follow up on the same area!
+    s2 = copilot.suggest()
+    assert s2["area"] == s1["area"]
+    copilot.asked(s2["question"])
+    f2 = copilot.record("It uses SQLite, though someone else said MongoDB.")
+    notes2 = copilot.notes()
+    assert len(notes2["verified"]) == 1
+    assert len(notes2["contradicted"]) == 1
+    assert all(ev["type"] == "code" for item in notes2["verified"] for ev in item["evidence"])
+
+
+def test_llm_timeout_or_error_falls_back_safely(tmp_path):
+    from interviewer.inference import InferenceError
+
+    class FailingModel:
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            raise InferenceError("Simulated 20s timeout")
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_01, "copilot", model=FailingModel())
+    s1 = copilot.suggest()
+    assert s1["question"] is not None
+    copilot.asked(s1["question"])
+    f1 = copilot.record("selfchat indexes messages in SQLite.")
+    assert "assessment" in f1
+    assert copilot.session.fallback_count == 2

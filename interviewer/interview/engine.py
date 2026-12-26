@@ -130,15 +130,20 @@ class DeterministicAnswerEvaluator:
                 assessment=assessment,
                 follow_up=None,
                 needs_follow_up=True,
+                evidence_sufficient=False,
                 evidence=code_evidence,
                 unclear_notes=unclear,
             )
+        answer_tokens = tokens(context.answer)
+        code_tokens = set().union(*(tokens(c.keywords) | tokens(c.text) for c in context.code_chunks)) if context.code_chunks else set()
+        technical_overlap = len(answer_tokens & code_tokens)
+        concise_technical = technical_overlap >= 2 or word_count >= 8
         assessment = (
-            f"Turn {context.turn} recorded ({word_count} word(s)) for {context.area}"
+            f"Turn {context.turn} recorded ({word_count} word(s), {technical_overlap} code-token match(es)) for {context.area}"
             + (f" on {context.project}." if context.project else ".")
             + " Model-based claim verification is pending."
         )
-        needs_follow_up = word_count < 8
+        needs_follow_up = not concise_technical
         follow_up = (
             f"Ask for a concrete file, function, or trade-off in {context.project or 'the project'}."
             if needs_follow_up else None
@@ -151,6 +156,7 @@ class DeterministicAnswerEvaluator:
             assessment=assessment,
             follow_up=follow_up,
             needs_follow_up=needs_follow_up,
+            evidence_sufficient=concise_technical,
             evidence=code_evidence,
             unclear_notes=unclear,
         )
@@ -168,6 +174,8 @@ class TurnRecord:
     evidence: list[Evidence]
     answer: str | None = None
     feedback: Feedback | None = None
+    claims: tuple[dict, ...] = ()
+    used_fallback: bool = False
 
 
 @dataclass
@@ -177,7 +185,9 @@ class PlanSlot:
     project: str | None = None
     requirement_ids: list[str] = field(default_factory=list)
     evidence: list[Evidence] = field(default_factory=list)
-    covered: bool = False
+    asked_count: int = 0
+    evidence_sufficient: bool = False
+    needs_follow_up: bool = False
     follow_ups: int = 0
 
 
@@ -209,8 +219,10 @@ class InterviewSession:
         self.asked_normalized: set[str] = set()
         self.used_chunk_ids: set[str] = set()
         self.covered_areas: set[Area] = set()
+        self.sufficient_areas: set[Area] = set()
         self.covered_projects: set[str] = set()
         self.covered_requirements: set[str] = set()
+        self.fallback_count: int = 0
 
         self.verified_notes: list[NoteItem] = []
         self.contradicted_notes: list[NoteItem] = []
@@ -263,49 +275,57 @@ class InterviewSession:
         return None
 
     def _citable_chunks(self, repo: str | None, query: str, limit: int = 3) -> list[CodeChunk]:
-        hits = self.preparation.index.search(query, repo=repo, limit=max(limit * 3, 8))
-        citable: list[CodeChunk] = []
-        for chunk, _score in hits:
+        hits = self.preparation.index.search(query, repo=repo, limit=max(limit * 4, 12))
+        citable: list[tuple[CodeChunk, float]] = []
+        for chunk, score in hits:
             prepared_repo = self.preparation.repositories.get(chunk.citation.repo)
             if prepared_repo is None or prepared_repo.repository.reference != "main":
                 continue
-            citable.append(chunk)
-        # Prefer unused, non-test implementation chunks first.
-        citable.sort(key=lambda c: (
-            c.id in self.used_chunk_ids,
-            _is_test_path(c.citation.path),
-            c.citation.path,
-            c.citation.start_line,
+            citable.append((chunk, score))
+        # Preserve BM25 relevance (-score) within unused and non-test priority tiers.
+        citable.sort(key=lambda item: (
+            item[0].id in self.used_chunk_ids,
+            _is_test_path(item[0].citation.path),
+            -item[1],
+            item[0].id,
         ))
-        return citable[:limit]
+        return [chunk for chunk, _score in citable[:limit]]
 
     def _should_stop_ai_only(self) -> bool:
         if self.mode != "ai_only":
             return False
         if self.questions_asked < MIN_AI_ONLY_TURNS:
             return False
-        all_areas_covered = all(area in self.covered_areas for area in ALL_AREAS)
-        all_slots_covered = all(slot.covered for slot in self.slots)
-        return all_areas_covered and all_slots_covered
+        all_areas_sufficient = all(area in self.sufficient_areas for area in ALL_AREAS)
+        all_slots_resolved = all(
+            slot.evidence_sufficient or (slot.asked_count > 0 and slot.follow_ups >= 2)
+            for slot in self.slots
+        )
+        return all_areas_sufficient and all_slots_resolved
 
     def _next_slot_index(self) -> int | None:
-        # First prefer follow-up on the most recent turn if its evaluator requested one and cap < 2.
+        # First prefer follow-up on the most recent turn if evaluation requested one and cap < 2.
         if self.turns and self.pending_slot_index is not None:
             last_turn = self.turns[-1]
             slot = self.slots[self.pending_slot_index] if 0 <= self.pending_slot_index < len(self.slots) else None
             if (
                 slot is not None
-                and last_turn.feedback is not None
-                and last_turn.feedback.follow_up is not None
+                and slot.needs_follow_up
+                and (last_turn.feedback is not None and last_turn.feedback.follow_up is not None)
                 and slot.follow_ups < 2
             ):
                 return self.pending_slot_index
-        # Otherwise pick first uncovered slot, prioritizing uncovered areas.
+        # Next pick unasked slots in areas without sufficient evidence yet.
         for idx, slot in enumerate(self.slots):
-            if not slot.covered and slot.area not in self.covered_areas:
+            if slot.asked_count == 0 and slot.area not in self.sufficient_areas:
                 return idx
+        # Next pick any remaining unasked slot.
         for idx, slot in enumerate(self.slots):
-            if not slot.covered:
+            if slot.asked_count == 0:
+                return idx
+        # Finally revisit slots that were asked but lack sufficient evidence (within follow-up cap).
+        for idx, slot in enumerate(self.slots):
+            if not slot.evidence_sufficient and slot.follow_ups < 2:
                 return idx
         return None
 
@@ -354,8 +374,18 @@ class InterviewSession:
         query = " ".join(part for part in [slot.focus, slot.project or "", *slot.requirement_ids] if part)
         chunks = self._citable_chunks(repo, query, limit=3)
         evidence: list[Evidence] = [c.citation for c in chunks[:2]] or list(slot.evidence[:2])
-        is_follow_up = slot.covered and slot.follow_ups < 2
+        is_follow_up = slot.asked_count > 0 and slot.follow_ups < 2
         last_answer = self.turns[-1].answer if self.turns else None
+        project_brief = next((p for p in self.preparation.brief.projects if p.name == slot.project), None)
+        open_claims = tuple(c.claim for c in project_brief.claims if c.status == "unverifiable") if project_brief else ()
+        req_labels = tuple(
+            f"{r.id}: {r.label}" for r in self.preparation.requirements
+            if not slot.requirement_ids or r.id in slot.requirement_ids
+        )
+        prev_turns = tuple(
+            {"turn": t.turn, "area": t.area, "question": t.question, "answer": t.answer}
+            for t in self.turns[-3:]
+        )
 
         for attempt in range(3):
             ctx = QuestionContext(
@@ -372,8 +402,15 @@ class InterviewSession:
                 asked_questions=tuple(t.question for t in self.turns),
                 last_answer=last_answer,
                 is_follow_up=is_follow_up,
+                project_overview=project_brief.overview if project_brief else None,
+                project_build_status=project_brief.build_status if project_brief else None,
+                open_claims=open_claims,
+                requirements=req_labels,
+                previous_turns=prev_turns,
             )
             generated = self.question_generator.generate(ctx)
+            if generated.used_fallback:
+                self.fallback_count += 1
             q_text = _one_line(generated.question)
             if _normalize_question(q_text) not in self.asked_normalized:
                 suggestion = Suggestion(
@@ -479,17 +516,19 @@ class InterviewSession:
         for chunk in chunks:
             self.used_chunk_ids.add(chunk.id)
 
-        # Mark matching plan slot covered (or increment follow_up count).
+        # Update slot asked_count / follow_ups without prematurely marking evidence_sufficient.
         if was_suggested and self.pending_slot_index is not None and 0 <= self.pending_slot_index < len(self.slots):
             slot = self.slots[self.pending_slot_index]
-            if slot.covered:
+            if slot.asked_count > 0:
                 slot.follow_ups += 1
-            else:
-                slot.covered = True
+            slot.asked_count += 1
+            self._active_slot_index: int | None = self.pending_slot_index
         else:
-            for slot in self.slots:
-                if not slot.covered and slot.area == area and (slot.project == project or slot.project is None):
-                    slot.covered = True
+            self._active_slot_index = None
+            for idx, slot in enumerate(self.slots):
+                if slot.asked_count == 0 and slot.area == area and (slot.project == project or slot.project is None):
+                    slot.asked_count += 1
+                    self._active_slot_index = idx
                     break
 
         self.pending_suggestion = None
@@ -508,6 +547,16 @@ class InterviewSession:
         repo = self._repo_for_project(turn_record.project)
         chunks = self._citable_chunks(repo, f"{turn_record.question} {candidate_answer}", limit=3)
 
+        prepared_repo = self.preparation.repositories.get(repo) if repo else None
+        commit_context = tuple(
+            f"{c.id[:10]}: {', '.join(ch.path for ch in c.changes[:3])}"
+            for c in (prepared_repo.repository.commits[:4] if prepared_repo else [])
+        )
+        prev_turns = tuple(
+            {"turn": t.turn, "area": t.area, "question": t.question, "answer": t.answer}
+            for t in self.turns[:-1][-3:]
+        )
+
         eval_ctx = EvaluationContext(
             turn=turn_record.turn,
             question=turn_record.question,
@@ -517,8 +566,24 @@ class InterviewSession:
             repo=repo,
             requirement_ids=list(turn_record.requirement_ids),
             code_chunks=chunks,
+            previous_turns=prev_turns,
+            commit_context=commit_context,
         )
         evaluation = self.answer_evaluator.evaluate(eval_ctx)
+        if evaluation.used_fallback:
+            self.fallback_count += 1
+        turn_record.claims = evaluation.claims
+        turn_record.used_fallback = evaluation.used_fallback
+
+        if evaluation.evidence_sufficient:
+            self.sufficient_areas.add(turn_record.area)
+        active_idx = getattr(self, "_active_slot_index", None)
+        if active_idx is not None and 0 <= active_idx < len(self.slots):
+            slot = self.slots[active_idx]
+            slot.needs_follow_up = evaluation.needs_follow_up
+            slot.evidence_sufficient = evaluation.evidence_sufficient or (slot.follow_ups >= 2)
+            if slot.evidence_sufficient:
+                self.sufficient_areas.add(slot.area)
 
         combined_evidence: list[dict | Evidence] = []
         quote = _answer_quote(candidate_answer)

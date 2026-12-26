@@ -7,6 +7,7 @@ from .engine import (
     ALL_AREAS, DeterministicAnswerEvaluator, DeterministicQuestionGenerator,
     InterviewSession, MIN_AI_ONLY_TURNS, PlanSlot, TurnRecord,
 )
+from .llm import LLMAnswerEvaluator, LLMQuestionGenerator
 
 __all__ = [
     "ALL_AREAS",
@@ -18,6 +19,8 @@ __all__ = [
     "Feedback",
     "GeneratedQuestion",
     "InterviewSession",
+    "LLMAnswerEvaluator",
+    "LLMQuestionGenerator",
     "MIN_AI_ONLY_TURNS",
     "NoteItem",
     "Notes",

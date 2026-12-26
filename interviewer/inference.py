@@ -32,7 +32,7 @@ class RejectRedirects(HTTPRedirectHandler):
 
 
 class LlamaServer:
-    def __init__(self, port: int = 8080, timeout: float = 15, max_tokens: int = 256):
+    def __init__(self, port: int = 8080, timeout: float = 15, max_tokens: int = 384):
         if not 1 <= port <= 65535 or timeout <= 0 or max_tokens <= 0:
             raise ValueError("Invalid local inference configuration")
         self.url = f"http://127.0.0.1:{port}/v1/chat/completions"
@@ -41,11 +41,16 @@ class LlamaServer:
         self.http = build_opener(ProxyHandler({}), RejectRedirects())
         self.lock = Lock()
 
-    def generate(self, instruction: str, data: str, output: type[Output]) -> Output:
-        result, _ = self.generate_measured(instruction, data, output)
+    def generate(self, instruction: str, data: str, output: type[Output], *, timeout: float | None = None) -> Output:
+        result, _ = self.generate_measured(instruction, data, output, timeout=timeout)
         return result
 
-    def generate_measured(self, instruction: str, data: str, output: type[Output]) -> tuple[Output, Usage]:
+    def generate_measured(
+        self, instruction: str, data: str, output: type[Output], *, timeout: float | None = None
+    ) -> tuple[Output, Usage]:
+        effective_timeout = self.timeout if timeout is None else timeout
+        if effective_timeout <= 0:
+            raise InferenceError("Inference timeout budget exhausted")
         payload = {
             "messages": [
                 {"role": "system", "content": instruction},
@@ -63,7 +68,7 @@ class LlamaServer:
         }
         request = Request(self.url, json.dumps(payload).encode(), {"Content-Type": "application/json"})
         try:
-            with self.lock, self.http.open(request, timeout=self.timeout) as response:
+            with self.lock, self.http.open(request, timeout=effective_timeout) as response:
                 reply = json.loads(response.read(1024 * 1024))
             choice = reply["choices"][0]
             if choice["finish_reason"] != "stop" or choice["message"].get("reasoning_content"):

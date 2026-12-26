@@ -95,6 +95,11 @@ class QuestionContext:
     asked_questions: tuple[str, ...]
     last_answer: str | None = None
     is_follow_up: bool = False
+    project_overview: str | None = None
+    project_build_status: str | None = None
+    open_claims: tuple[str, ...] = ()
+    requirements: tuple[str, ...] = ()
+    previous_turns: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -104,6 +109,7 @@ class GeneratedQuestion:
     area: Area
     project: str | None = None
     evidence: list[Evidence] = field(default_factory=list)
+    used_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,6 +122,8 @@ class EvaluationContext:
     repo: str | None
     requirement_ids: list[str]
     code_chunks: list[CodeChunk]
+    previous_turns: tuple[dict, ...] = ()
+    commit_context: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -123,10 +131,13 @@ class AnswerEvaluation:
     assessment: str
     follow_up: str | None = None
     needs_follow_up: bool = False
+    evidence_sufficient: bool = True
     evidence: list[Evidence] = field(default_factory=list)
     verified_notes: list[NoteItem] = field(default_factory=list)
-    contradicted_notes: list[NoteItem] = Field(default_factory=list) if False else field(default_factory=list)
+    contradicted_notes: list[NoteItem] = field(default_factory=list)
     unclear_notes: list[NoteItem] = field(default_factory=list)
+    claims: tuple[dict, ...] = ()
+    used_fallback: bool = False
 
 
 class QuestionGenerator(Protocol):

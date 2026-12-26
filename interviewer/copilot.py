@@ -1,6 +1,8 @@
 """Notebook-compatible adapter for preparation and Phase 2 interview orchestration."""
+from .inference import LocalModel
 from .interview.contracts import AnswerEvaluator, QuestionGenerator
 from .interview.engine import InterviewSession
+from .interview.llm import LLMAnswerEvaluator, LLMQuestionGenerator
 from .preparation.contracts import StartParams
 from .preparation.engine import Preparation, PreparationEngine
 
@@ -10,12 +12,27 @@ class Copilot:
         self,
         *,
         allow_python_fallback: bool = False,
+        model: LocalModel | None = None,
         question_generator: QuestionGenerator | None = None,
         answer_evaluator: AnswerEvaluator | None = None,
+        llm_timeout_seconds: float = 14.0,
     ):
         self.engine = PreparationEngine(allow_python_fallback=allow_python_fallback)
-        self.question_generator = question_generator
-        self.answer_evaluator = answer_evaluator
+        self.model = model
+        if question_generator is not None:
+            self.question_generator = question_generator
+        elif model is not None:
+            self.question_generator = LLMQuestionGenerator(model, timeout_seconds=llm_timeout_seconds)
+        else:
+            self.question_generator = None
+
+        if answer_evaluator is not None:
+            self.answer_evaluator = answer_evaluator
+        elif model is not None:
+            self.answer_evaluator = LLMAnswerEvaluator(model, timeout_seconds=llm_timeout_seconds)
+        else:
+            self.answer_evaluator = None
+
         self.preparation: Preparation | None = None
         self.session: InterviewSession | None = None
 
