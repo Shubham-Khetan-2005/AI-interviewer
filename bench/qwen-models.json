@@ -1,0 +1,14 @@
+[
+  {
+    "label": "Qwen3-8B Q4_K_M",
+    "path": "models/Qwen3-8B-Q4_K_M.gguf",
+    "sha256": "120307ba529eb2439d6c430d94104dabd578497bc7bfe7e322b5d9933b449bd4",
+    "source": "https://huggingface.co/unsloth/Qwen3-8B-GGUF/blob/14d6a0c6f786c9914abcc33c4c95c81439574020/Qwen3-8B-Q4_K_M.gguf"
+  },
+  {
+    "label": "Qwen3.5-9B Q4_K_M",
+    "path": "models/Qwen3.5-9B-Q4_K_M.gguf",
+    "sha256": "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
+    "source": "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/blob/99a1b2185534379e6e8b5ec869da25d3e7b3f73c/Qwen3.5-9B-Q4_K_M.gguf"
+  }
+]

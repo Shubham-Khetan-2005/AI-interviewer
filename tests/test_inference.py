@@ -1,0 +1,75 @@
+import json
+from io import BytesIO
+from urllib.request import Request
+
+from pydantic import BaseModel, ConfigDict
+import pytest
+
+from interviewer.inference import InferenceError, LlamaServer
+from interviewer.metrics import Measure
+
+
+class Result(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    count: int
+
+
+class LocalTransport:
+    response_json = '{"count":2}'
+    finish_reason = "stop"
+
+    def open(self, request, *, timeout):
+        assert request.full_url == "http://127.0.0.1:8080/v1/chat/completions"
+        assert timeout == 15
+        self.request_json = json.loads(request.data)
+        reply = {"choices": [{
+            "finish_reason": self.finish_reason,
+            "message": {"content": self.response_json},
+        }]}
+        return BytesIO(json.dumps(reply).encode())
+
+
+@pytest.fixture
+def client():
+    client = LlamaServer()
+    client.http = LocalTransport()
+    return client
+
+
+def test_repeatable_request_and_validated_output(client):
+    requests = []
+    for _ in range(3):
+        assert client.generate("Count items", "['a', 'b']", Result).count == 2
+        requests.append(client.http.request_json)
+    assert requests[0] == requests[1] == requests[2]
+    assert requests[0]["temperature"] == 0
+    assert requests[0]["cache_prompt"] is False
+    assert requests[0]["response_format"]["schema"]["additionalProperties"] is False
+
+
+@pytest.mark.parametrize("reply,finish", [('{"count":"2"}', "stop"), ('{"count":2,"x":1}', "stop"),
+                                           ("broken", "stop"), ('{"count":2}', "length")])
+def test_invalid_reply_fails_closed(client, reply, finish):
+    client.http.response_json = reply
+    client.http.finish_reason = finish
+    with pytest.raises(InferenceError):
+        client.generate("Count", "data", Result)
+
+
+def test_no_redirect():
+    from interviewer.inference import RejectRedirects
+
+    handler = RejectRedirects()
+    reply = handler.http_error_302(
+        Request("http://127.0.0.1:8080"), BytesIO(), 302, "redirect",
+        {"location": "https://example.invalid"},
+    )
+    assert reply is None
+
+
+def test_metrics():
+    with Measure() as measurement:
+        assert measurement.seconds == 0
+    assert measurement.seconds > 0
+    assert measurement.peak_rss_bytes > 0
+    assert measurement.peak_vram_bytes is None
