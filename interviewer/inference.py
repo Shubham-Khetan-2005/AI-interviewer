@@ -37,7 +37,7 @@ class RejectRedirects(HTTPRedirectHandler):
 
 
 class LlamaServer:
-    def __init__(self, port: int = 8080, timeout: float = 15, max_tokens: int = 384):
+    def __init__(self, port: int = 8080, timeout: float = 15, max_tokens: int = 640):
         if not 1 <= port <= 65535 or timeout <= 0 or max_tokens <= 0:
             raise ValueError("Invalid local inference configuration")
         self.url = f"http://127.0.0.1:{port}/v1/chat/completions"
@@ -90,5 +90,5 @@ class LlamaServer:
             usage = reply.get("usage") or {}
             counts = [usage.get(field) for field in ("prompt_tokens", "completion_tokens")]
             return result, Usage(*(n if type(n) is int and n >= 0 else None for n in counts), content)
-        except (URLError, OSError, ValueError, TypeError, KeyError, IndexError, ValidationError):
-            raise InferenceError("Invalid or unavailable local inference response") from None
+        except (URLError, OSError, ValueError, TypeError, KeyError, IndexError, ValidationError) as exc:
+            raise InferenceError(f"Invalid or unavailable local inference response ({type(exc).__name__}: {exc})") from None

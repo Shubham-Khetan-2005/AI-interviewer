@@ -178,7 +178,10 @@ class TurnRecord:
     feedback: Feedback | None = None
     claims: tuple[dict, ...] = ()
     used_fallback: bool = False
+    fallback_reason: str | None = None
     raw_model_output: str | None = None
+    retrieved_snippets: dict[str, dict] = field(default_factory=dict)
+    retrieved_chunks: list[CodeChunk] = field(default_factory=list)
     answer_quote: str | None = None
 
 
@@ -278,22 +281,39 @@ class InterviewSession:
                 return project.repo
         return None
 
-    def _citable_chunks(self, repo: str | None, query: str, limit: int = 3) -> list[CodeChunk]:
+    def _citable_chunks(
+        self,
+        repo: str | None,
+        query: str,
+        limit: int = 3,
+        *,
+        prefer_unused: bool = True,
+        seed_chunks: list[CodeChunk] | None = None,
+    ) -> list[CodeChunk]:
         hits = self.preparation.index.search(query, repo=repo, limit=max(limit * 4, 12))
         citable: list[tuple[CodeChunk, float]] = []
+        seen: set[str] = set()
         for chunk, score in hits:
             prepared_repo = self.preparation.repositories.get(chunk.citation.repo)
             if prepared_repo is None or prepared_repo.repository.reference != "main":
                 continue
-            citable.append((chunk, score))
-        # Preserve BM25 relevance (-score) within unused and non-test priority tiers.
+            novelty_penalty = 1.5 if (prefer_unused and chunk.id in self.used_chunk_ids) else 0.0
+            citable.append((chunk, score - novelty_penalty))
+            seen.add(chunk.id)
+        # Keep non-test implementation code prioritized, preserving BM25 relevance (-adjusted_score).
         citable.sort(key=lambda item: (
-            item[0].id in self.used_chunk_ids,
             _is_test_path(item[0].citation.path),
             -item[1],
             item[0].id,
         ))
-        return [chunk for chunk, _score in citable[:limit]]
+        selected = [chunk for chunk, _score in citable[:limit]]
+        if seed_chunks:
+            selected_ids = {c.id for c in selected}
+            for sc in seed_chunks:
+                if sc.id not in selected_ids and len(selected) < limit:
+                    selected.append(sc)
+                    selected_ids.add(sc.id)
+        return selected[:limit]
 
     def _should_stop_ai_only(self) -> bool:
         if self.mode != "ai_only":
@@ -376,10 +396,13 @@ class InterviewSession:
         slot = self.slots[slot_idx]
         repo = self._repo_for_project(slot.project)
         query = " ".join(part for part in [slot.focus, slot.project or "", *slot.requirement_ids] if part)
-        chunks = self._citable_chunks(repo, query, limit=3)
-        evidence: list[Evidence] = [c.citation for c in chunks[:2]] or list(slot.evidence[:2])
         is_follow_up = slot.asked_count > 0 and slot.follow_ups < 2
         last_turn = self.turns[-1] if self.turns else None
+        seed_chunks = list(last_turn.retrieved_chunks) if (is_follow_up and last_turn) else None
+        chunks = self._citable_chunks(
+            repo, query, limit=3, prefer_unused=not is_follow_up, seed_chunks=seed_chunks
+        )
+        evidence: list[Evidence] = [c.citation for c in chunks[:2]] or list(slot.evidence[:2])
         last_answer = last_turn.answer if last_turn else None
         last_question = last_turn.question if last_turn else None
         last_follow_up_hint = last_turn.feedback.follow_up if (last_turn and last_turn.feedback) else None
@@ -497,7 +520,7 @@ class InterviewSession:
                 matched_reqs.append(req.id)
 
         repo = self._repo_for_project(best_project)
-        chunks = self._citable_chunks(repo, question, limit=3)
+        chunks = self._citable_chunks(repo, question, limit=3, prefer_unused=False)
         return best_area, best_project, matched_reqs, chunks
 
     def asked(self, question: str) -> dict:
@@ -539,6 +562,7 @@ class InterviewSession:
             project=project,
             requirement_ids=req_ids,
             evidence=evidence,
+            retrieved_chunks=list(chunks),
         )
         self.turns.append(record)
         self.asked_normalized.add(_normalize_question(cleaned))
@@ -578,7 +602,14 @@ class InterviewSession:
         turn_record = self.turns[-1]
         turn_record.answer = candidate_answer
         repo = self._repo_for_project(turn_record.project)
-        chunks = self._citable_chunks(repo, f"{turn_record.question} {candidate_answer}", limit=3)
+        chunks = self._citable_chunks(
+            repo,
+            f"{turn_record.question} {candidate_answer}",
+            limit=3,
+            prefer_unused=False,
+            seed_chunks=turn_record.retrieved_chunks,
+        )
+        turn_record.retrieved_chunks = chunks
 
         prepared_repo = self.preparation.repositories.get(repo) if repo else None
         commit_context = tuple(
@@ -607,7 +638,9 @@ class InterviewSession:
             self.fallback_count += 1
         turn_record.claims = evaluation.claims
         turn_record.used_fallback = evaluation.used_fallback
+        turn_record.fallback_reason = evaluation.fallback_reason
         turn_record.raw_model_output = evaluation.raw_model_output
+        turn_record.retrieved_snippets = dict(evaluation.retrieved_snippets)
         turn_record.answer_quote = _answer_quote(candidate_answer)
 
         if evaluation.evidence_sufficient:
@@ -710,10 +743,16 @@ class InterviewSession:
         if not self._has_both_repo_and_answer(evidence):
             return "Inconclusive", []
         # Conservative evidence-based authorship rules:
-        # 1. Not Author requires >= 2 contradicted turns and 0 verified ownership claims.
+        # 1. A candidate cannot receive Not Author solely for getting technical questions wrong:
+        #    require >= 2 contradicted turns, 0 verified turns, 0 verified ownership claims,
+        #    AND at least 1 contradicted turn on an ownership-probed question.
         # 2. Author requires >= 1 verified ownership claim, >= 2 verified turns, and 0 contradicted turns.
         # 3. Any mixed, partial, or knowledge-only evidence remains Inconclusive.
-        if contradicted_turns >= 2 and ownership_claims == 0:
+        contradicted_ownership_turns = sum(
+            1 for t in turns
+            if t.area == "ownership" and any(c.get("status") == "contradicted" and c.get("evidence_count", 0) > 0 for c in t.claims)
+        )
+        if contradicted_turns >= 2 and verified_turns == 0 and ownership_claims == 0 and contradicted_ownership_turns >= 1:
             return "Not Author", evidence
         if ownership_claims >= 1 and verified_turns >= 2 and contradicted_turns == 0:
             return "Author", evidence

@@ -1,6 +1,7 @@
 """In-memory BM25 with exact and split identifier tokens."""
 from collections import Counter, defaultdict
 from math import log1p
+from pathlib import PurePosixPath
 import re
 from typing import Iterable, Protocol
 
@@ -40,6 +41,7 @@ class BM25:
         if limit <= 0:
             return []
         scores = defaultdict(float)
+        exact_terms = {w.casefold() for w in WORD.findall(query) if len(w) >= 3}
         for term in sorted(tokens(query)):
             postings = self.postings.get(term, {})
             count = len(postings)
@@ -49,5 +51,12 @@ class BM25:
                     continue
                 norm = 1 - B + B * self.lengths[chunk_id] / self.average
                 scores[chunk_id] += idf * frequency * (K1 + 1) / (frequency + K1 * norm)
+        for chunk_id in list(scores):
+            chunk = self.chunks[chunk_id]
+            stem = PurePosixPath(chunk.citation.path).stem.casefold()
+            if stem in exact_terms:
+                scores[chunk_id] += 6.0
+            if any(sym.kind != "import" and sym.name.casefold() in exact_terms for sym in chunk.symbols):
+                scores[chunk_id] += 4.0
         ranked = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))[:limit]
         return [(self.chunks[chunk_id], scores[chunk_id]) for chunk_id in ranked]

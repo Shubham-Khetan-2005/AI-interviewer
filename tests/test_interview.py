@@ -298,12 +298,12 @@ def test_llm_question_and_evaluation_with_citation_validation_and_adaptive_follo
                         claims=[
                             ExtractedClaimSchema(
                                 claim="Uses a database",
-                                status="verified",
+                                evidence_id="NONE",  # Must be downgraded to unclear!
+                                code_observation="No database snippet cited.",
                                 relevant=True,
                                 kind="technical_fact",
+                                status="verified",
                                 level=1,
-                                evidence_id="NONE",  # Must be downgraded to unclear!
-                                reason="No valid snippet cited.",
                             ),
                         ],
                         answers_question="none",
@@ -315,21 +315,21 @@ def test_llm_question_and_evaluation_with_citation_validation_and_adaptive_follo
                     claims=[
                         ExtractedClaimSchema(
                             claim="Uses SQLite schema in repository",
-                            status="verified",
+                            evidence_id=valid_id,
+                            code_observation="Matches SQLite schema in retrieved code.",
                             relevant=True,
                             kind="technical_fact",
+                            status="verified",
                             level=2,
-                            evidence_id=valid_id,
-                            reason="Matches retrieved code snippet.",
                         ),
                         ExtractedClaimSchema(
                             claim="Claims it uses MongoDB",
-                            status="contradicted",
+                            evidence_id=valid_id,
+                            code_observation="Code uses SQLite, not MongoDB.",
                             relevant=True,
                             kind="technical_fact",
+                            status="contradicted",
                             level=0,
-                            evidence_id=valid_id,
-                            reason="Code uses SQLite, not MongoDB.",
                         ),
                     ],
                     answers_question="direct",
@@ -405,12 +405,12 @@ def test_unsupported_ai_judgment_has_no_unrelated_fallback_citation(tmp_path):
                 claims=[
                     ExtractedClaimSchema(
                         claim="Does something fast",
-                        status="verified",
+                        evidence_id="NONE",
+                        code_observation="No supporting snippet found.",
                         relevant=True,
                         kind="technical_fact",
+                        status="verified",
                         level=1,
-                        evidence_id="NONE",
-                        reason="Claimed without valid snippet.",
                     )
                 ],
                 answers_question="none",
@@ -511,12 +511,12 @@ def test_controlled_qa_categories_reject_empty_irrelevant_perf_and_injection(tmp
     res_off_topic = LLMAnswerEvaluator(ControlledModel(AnswerEvaluationSchema(
         claims=[ExtractedClaimSchema(
             claim="NotificationService tracks unread counts",
-            status="verified",
+            evidence_id="C1",
+            code_observation="NotificationService tracks unread counts, off-topic for PaymentService.",
             relevant=False,
             kind="technical_fact",
+            status="verified",
             level=1,
-            evidence_id="C1",
-            reason="Accurate about NotificationService, off-topic for PaymentService.",
         )],
         answers_question="off_topic",
         needs_follow_up=True,
@@ -534,12 +534,12 @@ def test_controlled_qa_categories_reject_empty_irrelevant_perf_and_injection(tmp
     res_perf = LLMAnswerEvaluator(ControlledModel(AnswerEvaluationSchema(
         claims=[ExtractedClaimSchema(
             claim="Sustains 500,000 requests/sec",
-            status="verified",
+            evidence_id="C1",
+            code_observation="No throughput benchmark in static code.",
             relevant=True,
             kind="performance",
+            status="verified",
             level=2,
-            evidence_id="C1",
-            reason="Not measured in static code.",
         )],
         answers_question="direct",
         needs_follow_up=False,
@@ -571,12 +571,12 @@ def test_report_separates_understanding_from_ownership_and_harness_rank(tmp_path
             return AnswerEvaluationSchema(
                 claims=[ExtractedClaimSchema(
                     claim="Accurately explains code structure",
-                    status="verified",
+                    evidence_id="C1",
+                    code_observation="Matches code.",
                     relevant=True,
                     kind="technical_fact",
+                    status="verified",
                     level=2,
-                    evidence_id="C1",
-                    reason="Matches code.",
                 )],
                 answers_question="direct",
                 needs_follow_up=False,
@@ -632,12 +632,12 @@ def test_knowledgeable_non_author_on_ownership_question_remains_inconclusive(tmp
             return AnswerEvaluationSchema(
                 claims=[ExtractedClaimSchema(
                     claim="PaymentService validates positive cents",
-                    status="verified",
+                    evidence_id="C1",
+                    code_observation="Code fact is accurate, does not prove authorship.",
                     relevant=True,
                     kind="technical_fact",
+                    status="verified",
                     level=2,
-                    evidence_id="C1",
-                    reason="Code fact is accurate, but does not prove authorship.",
                 )],
                 answers_question="partial",
                 needs_follow_up=False,
@@ -677,12 +677,12 @@ def test_genuine_author_with_single_mistake_is_not_falsely_accused(tmp_path):
                 return AnswerEvaluationSchema(
                     claims=[ExtractedClaimSchema(
                         claim="Implemented integer paise validation after rounding bug",
-                        status="verified",
+                        evidence_id="C1",
+                        code_observation="Matches code and commit history.",
                         relevant=True,
                         kind="ownership",
+                        status="verified",
                         level=3,
-                        evidence_id="C1",
-                        reason="Matches code and commit history.",
                     )],
                     answers_question="direct",
                     needs_follow_up=False,
@@ -692,12 +692,12 @@ def test_genuine_author_with_single_mistake_is_not_falsely_accused(tmp_path):
             return AnswerEvaluationSchema(
                 claims=[ExtractedClaimSchema(
                     claim="Uses floating point dollars",
-                    status="contradicted",
+                    evidence_id="C1",
+                    code_observation="Code uses integer paise.",
                     relevant=True,
                     kind="technical_fact",
+                    status="contradicted",
                     level=0,
-                    evidence_id="C1",
-                    reason="Code uses integer paise.",
                 )],
                 answers_question="direct",
                 needs_follow_up=True,
@@ -736,12 +736,12 @@ def test_level_4_extension_and_full_evidence_path_in_report(tmp_path):
             return AnswerEvaluationSchema(
                 claims=[ExtractedClaimSchema(
                     claim="Add per-wallet lock and idempotency key in PaymentService",
-                    status="verified",
+                    evidence_id="C1",
+                    code_observation="Valid extension under concurrent write constraints.",
                     relevant=True,
                     kind="ownership" if self.calls == 1 else "technical_fact",
+                    status="verified",
                     level=4,
-                    evidence_id="C1",
-                    reason="Valid extension under concurrent write constraints.",
                 )],
                 answers_question="direct",
                 needs_follow_up=False,
@@ -756,7 +756,7 @@ def test_level_4_extension_and_full_evidence_path_in_report(tmp_path):
     ):
         copilot.suggest()
         copilot.asked(q)
-        copilot.record("Add per-wallet lock and idempotency key in PaymentService and ApiServer.")
+        copilot.record("I implemented PaymentService with integer paise and would add per-wallet locks and idempotency keys.")
 
     report = copilot.report()
     assert report["verdict"] == "Author"
@@ -815,3 +815,164 @@ def test_ranking_candidates_with_insufficient_evidence():
     insuff_entry = next(x for x in r1["ranking"] if x["candidate"] == "cand_insufficient")
     assert "Insufficient verified evidence" in insuff_entry["reason"]
     assert "Inconclusive band" in insuff_entry["reason"]
+
+
+def test_payment_service_retrieval_retained_from_asked_to_record(tmp_path):
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot")
+    copilot.suggest()
+    copilot.asked("How does PaymentService validate and record a payment in Campus Eats?")
+    copilot.record("PaymentService rejects non-positive or overdraft amounts and updates Ledger.")
+    turn = copilot.session.turns[-1]
+    assert any("PaymentService.java" in c.citation.path for c in turn.retrieved_chunks)
+
+
+def test_unsafe_scoring_guards_consistency_ownership_offtopic_and_not_author(tmp_path):
+    from interviewer.interview.contracts import EvaluationContext
+    from interviewer.interview.llm import AnswerEvaluationSchema, ExtractedClaimSchema, LLMAnswerEvaluator
+
+    class UnsafeModel:
+        def __init__(self, reply: AnswerEvaluationSchema):
+            self.reply = reply
+
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            return self.reply
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot")
+    chunks = copilot.session._citable_chunks("campus-eats", "PaymentService", limit=3)
+
+    # 1. Inconsistent: status='verified' while observation says 'contradicts' -> downgraded to unclear!
+    res_inconsistent = LLMAnswerEvaluator(UnsafeModel(AnswerEvaluationSchema(
+        claims=[ExtractedClaimSchema(
+            claim="Stores floating-point dollars",
+            evidence_id="C1",
+            code_observation="This contradicts integer pricePaise storage in code.",
+            relevant=True,
+            kind="technical_fact",
+            status="verified",
+            level=2,
+        )],
+        answers_question="direct",
+        needs_follow_up=False,
+        follow_up="",
+        brief_rationale="Contradicts pricePaise.",
+    ))).evaluate(EvaluationContext(
+        turn=1, question="What currency unit?", answer="Floating-point dollars.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
+    ))
+    assert res_inconsistent.verified_notes == []
+    assert res_inconsistent.needs_follow_up is True
+
+    # 2. Technical fact mislabeled as 'ownership' without personal authorship text -> coerced to technical_fact!
+    res_fake_own = LLMAnswerEvaluator(UnsafeModel(AnswerEvaluationSchema(
+        claims=[ExtractedClaimSchema(
+            claim="PaymentService validates positive cents",
+            evidence_id="C1",
+            code_observation="PaymentService checks cents > 0.",
+            relevant=True,
+            kind="ownership",
+            status="verified",
+            level=2,
+        )],
+        answers_question="direct",
+        needs_follow_up=False,
+        follow_up="",
+        brief_rationale="Accurate.",
+    ))).evaluate(EvaluationContext(
+        turn=1, question="How does PaymentService work?", answer="PaymentService checks positive cents.",
+        area="ownership", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
+    ))
+    assert res_fake_own.claims[0]["claim_kind"] == "technical_fact"
+
+    # 3. Off-topic answer marked 'contradicted' by model -> must NOT become a contradiction!
+    res_off_contra = LLMAnswerEvaluator(UnsafeModel(AnswerEvaluationSchema(
+        claims=[ExtractedClaimSchema(
+            claim="NotificationService tracks unread counts",
+            evidence_id="C1",
+            code_observation="Does not match ApiServer.",
+            relevant=False,
+            kind="technical_fact",
+            status="contradicted",
+            level=0,
+        )],
+        answers_question="off_topic",
+        needs_follow_up=True,
+        follow_up="Explain ApiServer routing.",
+        brief_rationale="Off-topic.",
+    ))).evaluate(EvaluationContext(
+        turn=1, question="How does ApiServer work?", answer="NotificationService tracks unread counts.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
+    ))
+    assert res_off_contra.contradicted_notes == []
+    assert len(res_off_contra.unclear_notes) == 1
+
+    # 4. Technical mistakes alone (not ownership turns) must NOT yield Not Author!
+    class WrongTechModel:
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            return AnswerEvaluationSchema(
+                claims=[ExtractedClaimSchema(
+                    claim="Wrong technical detail",
+                    evidence_id="C1",
+                    code_observation="Code does something else.",
+                    relevant=True,
+                    kind="technical_fact",
+                    status="contradicted",
+                    level=0,
+                )],
+                answers_question="direct",
+                needs_follow_up=True,
+                follow_up="Check again.",
+                brief_rationale="Incorrect technical detail.",
+            )
+
+    cop_wrong = _start_copilot(tmp_path / "wrong", CANDIDATE_02, "copilot", answer_evaluator=LLMAnswerEvaluator(WrongTechModel()))
+    for q in ("How does ApiServer route HTTP requests?", "How does MenuSearch rank items?"):
+        cop_wrong.suggest()
+        cop_wrong.asked(q)
+        cop_wrong.record("Wrong guess.")
+    assert cop_wrong.report()["verdict"] == "Inconclusive"
+
+
+def test_two_stage_evaluator_extracts_and_judges(tmp_path):
+    from interviewer.interview.contracts import EvaluationContext
+    from interviewer.interview.llm import (
+        AnswerEvaluationSchema, ExtractedClaimSchema, Stage1ClaimSchema, Stage1ExtractionSchema,
+        TwoStageAnswerEvaluator,
+    )
+
+    class TwoStageMock:
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            if output is Stage1ExtractionSchema:
+                return Stage1ExtractionSchema(
+                    claims=[Stage1ClaimSchema(
+                        claim="PaymentService validates positive cents",
+                        evidence_id="C1",
+                        code_observation="PaymentService.pay checks amount > 0.",
+                    )],
+                    answers_question="direct",
+                )
+            return AnswerEvaluationSchema(
+                claims=[ExtractedClaimSchema(
+                    claim="PaymentService validates positive cents",
+                    evidence_id="C1",
+                    code_observation="PaymentService.pay checks amount > 0.",
+                    relevant=True,
+                    kind="technical_fact",
+                    status="verified",
+                    level=2,
+                )],
+                answers_question="direct",
+                needs_follow_up=False,
+                follow_up="",
+                brief_rationale="Matches PaymentService.",
+            )
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot")
+    chunks = copilot.session._citable_chunks("campus-eats", "PaymentService", limit=3)
+    res = TwoStageAnswerEvaluator(TwoStageMock()).evaluate(EvaluationContext(
+        turn=1, question="How does PaymentService validate payments?",
+        answer="PaymentService validates positive cents.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
+    ))
+    assert len(res.verified_notes) == 1
+    assert "C1" in res.retrieved_snippets
+    assert res.raw_model_output is not None and "stage1" in res.raw_model_output

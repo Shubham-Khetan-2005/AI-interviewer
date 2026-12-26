@@ -150,7 +150,9 @@ class AnswerEvaluation:
     unclear_notes: list[NoteItem] = field(default_factory=list)
     claims: tuple[dict, ...] = ()
     used_fallback: bool = False
+    fallback_reason: str | None = None
     raw_model_output: str | None = None
+    retrieved_snippets: dict[str, dict] = field(default_factory=dict)
 
 
 class QuestionGenerator(Protocol):

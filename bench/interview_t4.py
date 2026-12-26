@@ -77,8 +77,6 @@ def run_controlled_qa_suite(client: LlamaServer, starter_kit: Path, run_root: Pa
         elapsed = round(monotonic() - t0, 3)
         notes = copilot.notes()
         turn = copilot.session.turns[-1]
-        repo = copilot.session._repo_for_project(turn.project)
-        chunks = copilot.session._citable_chunks(repo, f"{question} {answer}", limit=5)
         passed, expectation = _check_controlled_outcome(name, turn, feedback, notes)
         results.append({
             "case": name,
@@ -87,12 +85,13 @@ def run_controlled_qa_suite(client: LlamaServer, starter_kit: Path, run_root: Pa
             "latency_seconds": elapsed,
             "question": question,
             "answer": answer,
-            "retrieved_snippets": {f"C{i}": f"{c.citation.path}:{c.citation.start_line}-{c.citation.end_line}" for i, c in enumerate(chunks, 1)},
+            "retrieved_snippets": turn.retrieved_snippets,
             "raw_model_output": turn.raw_model_output,
             "validated_claims": list(turn.claims),
             "feedback": feedback,
             "notes_counts": {k: len(notes[k]) for k in ("verified", "contradicted", "unclear")},
             "used_fallback": turn.used_fallback,
+            "fallback_reason": turn.fallback_reason,
         })
     return results
 
