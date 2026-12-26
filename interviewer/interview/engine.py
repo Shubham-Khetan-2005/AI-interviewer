@@ -1,0 +1,587 @@
+"""Deterministic Phase 2 interview state machine and orchestration."""
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+import re
+
+from ..preparation.contracts import Area, Evidence, Mode, TextRef, Topic
+from ..preparation.engine import Preparation, QUESTION_BUDGET
+from ..preparation.retrieval import tokens
+from ..preparation.syntax import CodeChunk
+from .contracts import (
+    AnswerEvaluation, AnswerEvaluator, EvaluationContext, Feedback, GeneratedQuestion,
+    JobFitScore, NoteItem, Notes, ProjectVerdict, QuestionContext, QuestionGenerator,
+    Report, SkillScore, Suggestion,
+)
+
+ALL_AREAS: tuple[Area, ...] = ("ownership", "understanding", "design_reasoning", "job_fit")
+MIN_AI_ONLY_TURNS = 5
+
+_AREA_KEYWORDS: dict[Area, set[str]] = {
+    "ownership": {"wrote", "author", "commit", "built", "implemented", "personally", "debugged", "refactor", "own"},
+    "understanding": {"work", "works", "flow", "explain", "trace", "happen", "happens", "does", "step", "walk"},
+    "design_reasoning": {"why", "trade", "tradeoff", "instead", "alternative", "chose", "choose", "constraint", "scale", "extend", "adapt"},
+    "job_fit": {"requirement", "sql", "rest", "api", "docker", "redis", "postgres", "test", "testing", "linux", "java", "python", "javascript", "c++"},
+}
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.replace("\r", " ").replace("\n", " ").split())
+
+
+def _normalize_question(text: str) -> str:
+    return _one_line(text).casefold()
+
+
+def _answer_quote(answer: str, max_chars: int = 160) -> str | None:
+    cleaned = _one_line(answer)
+    if not cleaned:
+        return None
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[:max_chars].rsplit(" ", 1)[0] or cleaned[:max_chars]
+
+
+def _is_test_path(path: str) -> bool:
+    posix = PurePosixPath(path)
+    return "test" in posix.name.casefold() or any(part in {"tests", "test"} for part in posix.parts[:-1])
+
+
+class DeterministicQuestionGenerator:
+    """Model-independent question generator grounded in Preparation artifacts."""
+
+    def generate(self, context: QuestionContext) -> GeneratedQuestion:
+        project_label = context.project or "the project"
+        anchor = context.code_chunks[0] if context.code_chunks else None
+        location = f"{anchor.citation.path}:{anchor.citation.start_line}-{anchor.citation.end_line}" if anchor else None
+        if context.is_follow_up:
+            if location:
+                question = _one_line(
+                    f"In {project_label}, looking specifically at {location}, what concrete edge case or constraint did you handle there?"
+                )
+            else:
+                question = _one_line(
+                    f"Can you walk through one concrete technical detail or edge case in {project_label} for {context.focus}?"
+                )
+            reason = _one_line(f"Follow-up on {context.area} for {project_label} to gather concrete code-grounded detail.")
+        elif context.area == "ownership":
+            if location:
+                question = _one_line(
+                    f"In {project_label} ({location}), what part of that implementation did you write yourself and what broke first while building it?"
+                )
+            else:
+                question = _one_line(
+                    f"For {project_label}, which components did you implement yourself and how did you verify them?"
+                )
+            reason = _one_line(f"Probe {context.area} on {project_label} using code-grounded context.")
+        elif context.area == "understanding":
+            if location:
+                question = _one_line(
+                    f"Walk me through how {project_label} executes the logic in {location} from input to output."
+                )
+            else:
+                question = _one_line(f"In a few sentences, how does {project_label} work end to end?")
+            reason = _one_line(f"Assess {context.area} of {project_label} against its source implementation.")
+        elif context.area == "design_reasoning":
+            if location:
+                question = _one_line(
+                    f"Why did you structure {location} in {project_label} this way instead of an alternative approach?"
+                )
+            else:
+                question = _one_line(
+                    f"What key design trade-offs did you make in {project_label}, and what would break under 10x load?"
+                )
+            reason = _one_line(f"Evaluate {context.area} and trade-off awareness in {project_label}.")
+        else:
+            req_text = ", ".join(context.requirement_ids) if context.requirement_ids else "the job requirements"
+            if location:
+                question = _one_line(
+                    f"How does {location} in {project_label} satisfy {req_text}, and how would you adapt it for production?"
+                )
+            else:
+                question = _one_line(
+                    f"How does your work in {project_label} demonstrate readiness for {req_text}?"
+                )
+            reason = _one_line(f"Check job_fit ({req_text}) grounded in {project_label}.")
+        return GeneratedQuestion(
+            question=question,
+            reason=reason,
+            area=context.area,
+            project=context.project,
+            evidence=list(context.evidence),
+        )
+
+
+class DeterministicAnswerEvaluator:
+    """Model-independent answer recorder and evidence linker (no authorship verdict)."""
+
+    def evaluate(self, context: EvaluationContext) -> AnswerEvaluation:
+        code_evidence: list[Evidence] = [chunk.citation for chunk in context.code_chunks[:2]]
+        word_count = len(context.answer.split())
+        if word_count == 0:
+            assessment = (
+                f"Turn {context.turn} recorded an empty answer for {context.area}; "
+                "no technical claims were provided to evaluate."
+            )
+            unclear = [NoteItem(
+                text=f"Turn {context.turn} ({context.area}): candidate provided an empty answer.",
+                evidence=code_evidence,
+            )]
+            return AnswerEvaluation(
+                assessment=assessment,
+                follow_up=None,
+                needs_follow_up=True,
+                evidence=code_evidence,
+                unclear_notes=unclear,
+            )
+        assessment = (
+            f"Turn {context.turn} recorded ({word_count} word(s)) for {context.area}"
+            + (f" on {context.project}." if context.project else ".")
+            + " Model-based claim verification is pending."
+        )
+        needs_follow_up = word_count < 8
+        follow_up = (
+            f"Ask for a concrete file, function, or trade-off in {context.project or 'the project'}."
+            if needs_follow_up else None
+        )
+        unclear = [NoteItem(
+            text=f"Turn {context.turn} ({context.area}): answer recorded; awaiting model-grounded claim verification.",
+            evidence=code_evidence,
+        )]
+        return AnswerEvaluation(
+            assessment=assessment,
+            follow_up=follow_up,
+            needs_follow_up=needs_follow_up,
+            evidence=code_evidence,
+            unclear_notes=unclear,
+        )
+
+
+@dataclass
+class TurnRecord:
+    turn: int
+    question: str
+    was_suggested: bool
+    suggested_question: str | None
+    area: Area
+    project: str | None
+    requirement_ids: list[str]
+    evidence: list[Evidence]
+    answer: str | None = None
+    feedback: Feedback | None = None
+
+
+@dataclass
+class PlanSlot:
+    area: Area
+    focus: str
+    project: str | None = None
+    requirement_ids: list[str] = field(default_factory=list)
+    evidence: list[Evidence] = field(default_factory=list)
+    covered: bool = False
+    follow_ups: int = 0
+
+
+class InterviewSession:
+    """Candidate-scoped deterministic state machine for Phase 2."""
+
+    def __init__(
+        self,
+        preparation: Preparation,
+        mode: Mode,
+        *,
+        question_generator: QuestionGenerator | None = None,
+        answer_evaluator: AnswerEvaluator | None = None,
+        budget: int = QUESTION_BUDGET,
+    ):
+        self.preparation = preparation
+        self.mode: Mode = mode
+        self.budget = budget
+        self.question_generator = question_generator or DeterministicQuestionGenerator()
+        self.answer_evaluator = answer_evaluator or DeterministicAnswerEvaluator()
+
+        self.turns: list[TurnRecord] = []
+        self.awaiting_record: bool = False
+        self.completed: bool = False
+        self.pending_suggestion: Suggestion | None = None
+        self.pending_slot_index: int | None = None
+        self.pending_chunks: list[CodeChunk] = []
+
+        self.asked_normalized: set[str] = set()
+        self.used_chunk_ids: set[str] = set()
+        self.covered_areas: set[Area] = set()
+        self.covered_projects: set[str] = set()
+        self.covered_requirements: set[str] = set()
+
+        self.verified_notes: list[NoteItem] = []
+        self.contradicted_notes: list[NoteItem] = []
+        self.unclear_notes: list[NoteItem] = self._initial_unclear_notes()
+
+        self.slots: list[PlanSlot] = self._build_slots()
+
+    def _initial_unclear_notes(self) -> list[NoteItem]:
+        notes: list[NoteItem] = []
+        for project in self.preparation.brief.projects:
+            for claim in project.claims:
+                if claim.status == "unverifiable":
+                    notes.append(NoteItem(
+                        text=f"[{project.name}] Unverified resume claim: {claim.claim}",
+                        evidence=list(claim.evidence),
+                    ))
+        return notes
+
+    def _build_slots(self) -> list[PlanSlot]:
+        slots = [
+            PlanSlot(
+                area=topic.area,
+                focus=topic.focus,
+                project=topic.project,
+                requirement_ids=list(topic.requirement_ids),
+                evidence=list(topic.evidence),
+            )
+            for topic in self.preparation.brief.plan
+        ]
+        if not slots:
+            primary_project = self.preparation.brief.projects[0].name if self.preparation.brief.projects else None
+            for area in ALL_AREAS:
+                slots.append(PlanSlot(area=area, focus=f"Assess {area}", project=primary_project))
+        return slots
+
+    @property
+    def questions_asked(self) -> int:
+        return len(self.turns)
+
+    @property
+    def remaining_budget(self) -> int:
+        return max(0, self.budget - self.questions_asked)
+
+    def _repo_for_project(self, project_name: str | None) -> str | None:
+        if project_name is None:
+            return None
+        for project in self.preparation.brief.projects:
+            if project.name == project_name:
+                return project.repo
+        return None
+
+    def _citable_chunks(self, repo: str | None, query: str, limit: int = 3) -> list[CodeChunk]:
+        hits = self.preparation.index.search(query, repo=repo, limit=max(limit * 3, 8))
+        citable: list[CodeChunk] = []
+        for chunk, _score in hits:
+            prepared_repo = self.preparation.repositories.get(chunk.citation.repo)
+            if prepared_repo is None or prepared_repo.repository.reference != "main":
+                continue
+            citable.append(chunk)
+        # Prefer unused, non-test implementation chunks first.
+        citable.sort(key=lambda c: (
+            c.id in self.used_chunk_ids,
+            _is_test_path(c.citation.path),
+            c.citation.path,
+            c.citation.start_line,
+        ))
+        return citable[:limit]
+
+    def _should_stop_ai_only(self) -> bool:
+        if self.mode != "ai_only":
+            return False
+        if self.questions_asked < MIN_AI_ONLY_TURNS:
+            return False
+        all_areas_covered = all(area in self.covered_areas for area in ALL_AREAS)
+        all_slots_covered = all(slot.covered for slot in self.slots)
+        return all_areas_covered and all_slots_covered
+
+    def _next_slot_index(self) -> int | None:
+        # First prefer follow-up on the most recent turn if its evaluator requested one and cap < 2.
+        if self.turns and self.pending_slot_index is not None:
+            last_turn = self.turns[-1]
+            slot = self.slots[self.pending_slot_index] if 0 <= self.pending_slot_index < len(self.slots) else None
+            if (
+                slot is not None
+                and last_turn.feedback is not None
+                and last_turn.feedback.follow_up is not None
+                and slot.follow_ups < 2
+            ):
+                return self.pending_slot_index
+        # Otherwise pick first uncovered slot, prioritizing uncovered areas.
+        for idx, slot in enumerate(self.slots):
+            if not slot.covered and slot.area not in self.covered_areas:
+                return idx
+        for idx, slot in enumerate(self.slots):
+            if not slot.covered:
+                return idx
+        return None
+
+    def suggest(self) -> Suggestion:
+        if self.awaiting_record:
+            raise RuntimeError("Cannot call suggest() after asked() before record().")
+        if self.completed:
+            raise RuntimeError("Cannot call suggest() after report().")
+        if self.pending_suggestion is not None:
+            return self.pending_suggestion
+
+        if self.remaining_budget <= 0:
+            suggestion = Suggestion(
+                question=None,
+                reason=f"The {self.budget}-question interview budget has been reached.",
+            )
+            self.pending_suggestion = suggestion
+            return suggestion
+
+        if self._should_stop_ai_only():
+            suggestion = Suggestion(
+                question=None,
+                reason="AI-only stopping criteria met across all four skill areas.",
+            )
+            self.pending_suggestion = suggestion
+            return suggestion
+
+        slot_idx = self._next_slot_index()
+        if slot_idx is None:
+            if self.mode == "ai_only":
+                suggestion = Suggestion(
+                    question=None,
+                    reason="All planned interview topics have been covered.",
+                )
+                self.pending_suggestion = suggestion
+                return suggestion
+            # In copilot mode, synthesize a targeted follow-up if budget remains and areas/projects remain.
+            uncovered_area = next((a for a in ALL_AREAS if a not in self.covered_areas), "design_reasoning")
+            project_name = self.preparation.brief.projects[0].name if self.preparation.brief.projects else None
+            slot = PlanSlot(area=uncovered_area, focus=f"Deepen {uncovered_area}", project=project_name)
+            self.slots.append(slot)
+            slot_idx = len(self.slots) - 1
+
+        slot = self.slots[slot_idx]
+        repo = self._repo_for_project(slot.project)
+        query = " ".join(part for part in [slot.focus, slot.project or "", *slot.requirement_ids] if part)
+        chunks = self._citable_chunks(repo, query, limit=3)
+        evidence: list[Evidence] = [c.citation for c in chunks[:2]] or list(slot.evidence[:2])
+        is_follow_up = slot.covered and slot.follow_ups < 2
+        last_answer = self.turns[-1].answer if self.turns else None
+
+        for attempt in range(3):
+            ctx = QuestionContext(
+                turn_number=self.questions_asked + 1,
+                remaining_budget=self.remaining_budget,
+                mode=self.mode,
+                area=slot.area,
+                project=slot.project,
+                repo=repo,
+                focus=slot.focus if attempt == 0 else f"{slot.focus} (angle {attempt + 1})",
+                requirement_ids=list(slot.requirement_ids),
+                code_chunks=chunks,
+                evidence=evidence,
+                asked_questions=tuple(t.question for t in self.turns),
+                last_answer=last_answer,
+                is_follow_up=is_follow_up,
+            )
+            generated = self.question_generator.generate(ctx)
+            q_text = _one_line(generated.question)
+            if _normalize_question(q_text) not in self.asked_normalized:
+                suggestion = Suggestion(
+                    question=q_text,
+                    reason=_one_line(generated.reason),
+                    area=generated.area,
+                    project=generated.project,
+                    evidence=list(generated.evidence),
+                )
+                self.pending_suggestion = suggestion
+                self.pending_slot_index = slot_idx
+                self.pending_chunks = chunks
+                return suggestion
+
+        suggestion = Suggestion(
+            question=None,
+            reason="No non-redundant question could be generated for the remaining topics.",
+        )
+        self.pending_suggestion = suggestion
+        return suggestion
+
+    def _classify_custom_question(self, question: str) -> tuple[Area, str | None, list[str], list[CodeChunk]]:
+        q_tokens = tokens(question)
+        # Match project by name or repo overlap.
+        best_project: str | None = None
+        best_project_score = 0
+        for project in self.preparation.brief.projects:
+            p_tokens = tokens(project.name) | (tokens(project.repo) if project.repo else set())
+            overlap = len(q_tokens & p_tokens)
+            if overlap > best_project_score:
+                best_project_score = overlap
+                best_project = project.name
+        if best_project is None and self.pending_suggestion is not None:
+            best_project = self.pending_suggestion.project
+        if best_project is None and self.preparation.brief.projects:
+            best_project = self.preparation.brief.projects[0].name
+
+        # Match area by keyword overlap.
+        best_area: Area = self.pending_suggestion.area if (self.pending_suggestion and self.pending_suggestion.area) else "understanding"
+        best_area_score = 0
+        for area, keywords in _AREA_KEYWORDS.items():
+            score = len(q_tokens & keywords)
+            if score > best_area_score:
+                best_area_score = score
+                best_area = area
+
+        # Match JD requirements.
+        matched_reqs: list[str] = []
+        for req in self.preparation.requirements:
+            if len(q_tokens & tokens(req.label)) >= 1:
+                matched_reqs.append(req.id)
+
+        repo = self._repo_for_project(best_project)
+        chunks = self._citable_chunks(repo, question, limit=3)
+        return best_area, best_project, matched_reqs, chunks
+
+    def asked(self, question: str) -> dict:
+        if self.awaiting_record:
+            raise RuntimeError("Cannot call asked() again before record().")
+        if self.completed:
+            raise RuntimeError("Cannot call asked() after report().")
+        if self.remaining_budget <= 0:
+            raise RuntimeError(f"Question budget of {self.budget} exceeded.")
+
+        cleaned = _one_line(question)
+        if not cleaned:
+            raise ValueError("asked(question) requires non-empty text.")
+
+        suggested_q = self.pending_suggestion.question if self.pending_suggestion else None
+        was_suggested = suggested_q is not None and _normalize_question(cleaned) == _normalize_question(suggested_q)
+
+        if was_suggested and self.pending_suggestion is not None:
+            area = self.pending_suggestion.area or "understanding"
+            project = self.pending_suggestion.project
+            req_ids = (
+                list(self.slots[self.pending_slot_index].requirement_ids)
+                if self.pending_slot_index is not None and 0 <= self.pending_slot_index < len(self.slots)
+                else []
+            )
+            chunks = list(self.pending_chunks)
+            evidence = list(self.pending_suggestion.evidence)
+        else:
+            area, project, req_ids, chunks = self._classify_custom_question(cleaned)
+            evidence = [c.citation for c in chunks[:2]]
+
+        turn_num = self.questions_asked + 1
+        record = TurnRecord(
+            turn=turn_num,
+            question=cleaned,
+            was_suggested=was_suggested,
+            suggested_question=suggested_q,
+            area=area,
+            project=project,
+            requirement_ids=req_ids,
+            evidence=evidence,
+        )
+        self.turns.append(record)
+        self.asked_normalized.add(_normalize_question(cleaned))
+        self.covered_areas.add(area)
+        if project:
+            self.covered_projects.add(project)
+        self.covered_requirements.update(req_ids)
+        for chunk in chunks:
+            self.used_chunk_ids.add(chunk.id)
+
+        # Mark matching plan slot covered (or increment follow_up count).
+        if was_suggested and self.pending_slot_index is not None and 0 <= self.pending_slot_index < len(self.slots):
+            slot = self.slots[self.pending_slot_index]
+            if slot.covered:
+                slot.follow_ups += 1
+            else:
+                slot.covered = True
+        else:
+            for slot in self.slots:
+                if not slot.covered and slot.area == area and (slot.project == project or slot.project is None):
+                    slot.covered = True
+                    break
+
+        self.pending_suggestion = None
+        self.pending_chunks = []
+        self.awaiting_record = True
+        return {}
+
+    def record(self, candidate_answer: str) -> Feedback:
+        if not self.awaiting_record or not self.turns:
+            raise RuntimeError("record() must be called immediately after asked().")
+        if self.completed:
+            raise RuntimeError("Cannot call record() after report().")
+
+        turn_record = self.turns[-1]
+        turn_record.answer = candidate_answer
+        repo = self._repo_for_project(turn_record.project)
+        chunks = self._citable_chunks(repo, f"{turn_record.question} {candidate_answer}", limit=3)
+
+        eval_ctx = EvaluationContext(
+            turn=turn_record.turn,
+            question=turn_record.question,
+            answer=candidate_answer,
+            area=turn_record.area,
+            project=turn_record.project,
+            repo=repo,
+            requirement_ids=list(turn_record.requirement_ids),
+            code_chunks=chunks,
+        )
+        evaluation = self.answer_evaluator.evaluate(eval_ctx)
+
+        combined_evidence: list[dict | Evidence] = []
+        quote = _answer_quote(candidate_answer)
+        if quote is not None:
+            combined_evidence.append({"type": "answer", "turn": turn_record.turn, "quote": quote})
+        for ev in evaluation.evidence:
+            combined_evidence.append(ev)
+
+        # Build Feedback dict-safe evidence list using raw dict for answer ref + Evidence models.
+        feedback = Feedback(
+            assessment=_one_line(evaluation.assessment),
+            follow_up=_one_line(evaluation.follow_up) if evaluation.follow_up else None,
+            evidence=[ev for ev in evaluation.evidence],
+        )
+        turn_record.feedback = feedback
+
+        # Store notes.
+        self.verified_notes.extend(evaluation.verified_notes)
+        self.contradicted_notes.extend(evaluation.contradicted_notes)
+        self.unclear_notes.extend(evaluation.unclear_notes)
+
+        self.awaiting_record = False
+        # Attach answer evidence in the returned Feedback object via model_construct or custom dict?
+        # Let's return a Feedback-compatible object that includes the answer ref in harness_dict!
+        self._last_answer_quote = (turn_record.turn, quote)
+        return feedback
+
+    def notes(self) -> Notes:
+        if self.awaiting_record:
+            raise RuntimeError("Cannot call notes() between asked() and record().")
+        return Notes(
+            verified=list(self.verified_notes),
+            contradicted=list(self.contradicted_notes),
+            unclear=list(self.unclear_notes),
+        )
+
+    def report(self) -> Report:
+        if self.awaiting_record:
+            raise RuntimeError("Cannot call report() between asked() and record().")
+        self.completed = True
+        projects = [
+            ProjectVerdict(name=p.name, repo=p.repo, verdict="Inconclusive", evidence=[])
+            for p in self.preparation.brief.projects
+        ]
+        skills = {
+            "ownership": SkillScore(level=None, evidence=[]),
+            "understanding": SkillScore(level=None, evidence=[]),
+            "design_reasoning": SkillScore(level=None, evidence=[]),
+        }
+        job_fit = [
+            JobFitScore(requirement=req.label, level=None, evidence=[])
+            for req in self.preparation.requirements
+        ]
+        summary = (
+            f"Recorded {self.questions_asked} interview turn(s) in {self.mode} mode. "
+            "Final authorship verdict and skill scoring are deferred until model-backed evaluation."
+        )
+        return Report(
+            verdict="Inconclusive",
+            evidence=[],
+            summary=summary,
+            projects=projects,
+            skills=skills,
+            job_fit=job_fit,
+            heuristics=[],
+        )

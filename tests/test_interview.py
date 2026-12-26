@@ -1,0 +1,237 @@
+"""Tests for the Phase 2 deterministic interview foundation and official harness flows."""
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+from interviewer.copilot import Copilot
+from interviewer.interview import (
+    ALL_AREAS, AnswerEvaluation, EvaluationContext, GeneratedQuestion, QuestionContext,
+)
+
+KIT = Path(__file__).resolve().parents[1] / "starter-kit"
+CANDIDATE_01 = KIT / "candidates" / "candidate_01"
+CANDIDATE_02 = KIT / "candidates" / "candidate_02"
+DEMO_SCRIPT = KIT / "examples" / "scripts" / "demo_script.json"
+
+sys.path.insert(0, str(KIT))
+from harness import run as harness_run  # noqa: E402
+from harness.candidate import load_candidate, prepare_run_folder, start_params  # noqa: E402
+
+
+def _start_copilot(tmp_path: Path, candidate_dir: Path = CANDIDATE_01, mode: str = "copilot", **kwargs) -> Copilot:
+    copilot = Copilot(**kwargs)
+    candidate = load_candidate(str(candidate_dir))
+    data_dir, _ = prepare_run_folder(candidate, str(tmp_path))
+    params = start_params(candidate, data_dir, mode)
+    copilot.start(**params)
+    return copilot
+
+
+def test_repeated_suggest_does_not_consume_budget(tmp_path):
+    copilot = _start_copilot(tmp_path, CANDIDATE_01, "copilot")
+    first = copilot.suggest()
+    second = copilot.suggest()
+    third = copilot.suggest()
+    assert first == second == third
+    assert first["question"] is not None
+    assert copilot.session.questions_asked == 0
+    assert copilot.session.remaining_budget == 10
+
+
+def test_notes_before_first_turn_and_lifecycle_guards(tmp_path):
+    copilot = _start_copilot(tmp_path, CANDIDATE_01, "copilot")
+    initial_notes = copilot.notes()
+    assert set(initial_notes) == {"verified", "contradicted", "unclear"}
+
+    suggestion = copilot.suggest()
+    copilot.asked(suggestion["question"])
+    with pytest.raises(RuntimeError):
+        copilot.suggest()
+    with pytest.raises(RuntimeError):
+        copilot.notes()
+    with pytest.raises(RuntimeError):
+        copilot.report()
+
+    feedback = copilot.record("It stores SQLite records and checks data quality.")
+    assert "assessment" in feedback
+    assert "follow_up" in feedback
+    assert any(ev["type"] == "answer" and ev["turn"] == 1 for ev in feedback["evidence"])
+
+
+def test_tenth_question_boundary_and_budget_enforcement(tmp_path):
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot")
+    for turn in range(1, 11):
+        suggestion = copilot.suggest()
+        assert suggestion["question"] is not None
+        copilot.asked(suggestion["question"])
+        assert copilot.session.questions_asked == turn
+        assert copilot.session.remaining_budget == 10 - turn
+        copilot.record(f"Turn {turn} detailed technical explanation about Campus Eats.")
+
+    end_suggestion = copilot.suggest()
+    assert end_suggestion["question"] is None
+    with pytest.raises(RuntimeError):
+        copilot.asked("One extra question past budget?")
+
+
+def test_custom_interviewer_question_adapts_coverage_and_evidence(tmp_path):
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot")
+    first = copilot.suggest()
+    custom_q = "Why did you design PaymentService and ApiServer in Campus Eats this way?"
+    copilot.asked(custom_q)
+    assert copilot.session.questions_asked == 1
+    turn = copilot.session.turns[-1]
+    assert turn.was_suggested is False
+    assert turn.area == "design_reasoning"
+    assert turn.project == "Campus Eats"
+    assert any(ev.type == "code" and ev.repo == "campus-eats" for ev in turn.evidence)
+
+    copilot.record("We separated HTTP routing in ApiServer from ledger updates in PaymentService.")
+    assert "design_reasoning" in copilot.session.covered_areas
+    assert any(slot.area == "design_reasoning" and slot.covered for slot in copilot.session.slots)
+    next_suggestion = copilot.suggest()
+    assert next_suggestion["question"] is not None
+    assert next_suggestion["question"] != custom_q
+    assert next_suggestion["area"] == first["area"]
+
+
+def test_duplicate_question_prevention(tmp_path):
+    class DuplicateThenUniqueGenerator:
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, context: QuestionContext) -> GeneratedQuestion:
+            self.calls += 1
+            if self.calls <= 2:
+                return GeneratedQuestion(
+                    question="Walk me through the architecture.",
+                    reason="Check understanding.",
+                    area=context.area,
+                    project=context.project,
+                    evidence=context.evidence,
+                )
+            return GeneratedQuestion(
+                question=f"Unique question for turn {context.turn_number} on {context.area}?",
+                reason="Unique follow-up.",
+                area=context.area,
+                project=context.project,
+                evidence=context.evidence,
+            )
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_01, "copilot", question_generator=DuplicateThenUniqueGenerator())
+    q1 = copilot.suggest()
+    copilot.asked(q1["question"])
+    copilot.record("Detailed answer.")
+
+    q2 = copilot.suggest()
+    assert q2["question"] != q1["question"]
+
+
+def test_ai_only_early_termination_after_min_coverage(tmp_path):
+    copilot = _start_copilot(tmp_path, CANDIDATE_01, "ai_only")
+    asked_count = 0
+    for _ in range(10):
+        suggestion = copilot.suggest()
+        if suggestion["question"] is None:
+            break
+        asked_count += 1
+        copilot.asked(suggestion["question"])
+        copilot.record("Clear concrete answer with file details and trade-off explanation.")
+
+    assert 5 <= asked_count <= 10
+    assert all(area in copilot.session.covered_areas for area in ALL_AREAS)
+    assert copilot.suggest()["question"] is None
+
+
+def test_injectable_evaluator_triggers_followup_within_cap(tmp_path):
+    class FollowUpEvaluator:
+        def evaluate(self, context: EvaluationContext) -> AnswerEvaluation:
+            return AnswerEvaluation(
+                assessment="Needs more concrete detail.",
+                follow_up="Which exact function handles retries?",
+                needs_follow_up=True,
+                evidence=[c.citation for c in context.code_chunks[:1]],
+            )
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_01, "copilot", answer_evaluator=FollowUpEvaluator())
+    s1 = copilot.suggest()
+    copilot.asked(s1["question"])
+    f1 = copilot.record("Short answer.")
+    assert f1["follow_up"] == "Which exact function handles retries?"
+    s2 = copilot.suggest()
+    assert s2["question"] is not None
+    assert s2["area"] == s1["area"]
+
+
+def test_official_harness_copilot_custom_and_ten_turn_scripts(tmp_path):
+    custom_script = tmp_path / "custom_10.json"
+    turns = [
+        {"question": "What does selfchat do in practice?", "answer": "It indexes local chat logs."},
+        {"question": None, "answer": "Detailed SQLite schema explanation."},
+        {"question": None, "answer": "Trade-off between FTS5 and BM25."},
+        {"question": None, "answer": "Data quality checks on import."},
+        {"question": None, "answer": "Automation and scheduling notes."},
+        {"question": None, "answer": "Tlawng Raft consensus overview."},
+        {"question": None, "answer": "Raft log replication details."},
+        {"question": None, "answer": "Leader election timeout trade-offs."},
+        {"question": None, "answer": "Failure recovery on disk."},
+        {"question": "Final question: how would you extend selfchat?", "answer": "Add incremental sync."},
+    ]
+    custom_script.write_text(json.dumps({"notes_after_each_turn": True, "turns": turns}))
+
+    res = harness_run(
+        Copilot(),
+        candidate=str(CANDIDATE_01),
+        script=str(custom_script),
+        out_dir=str(tmp_path / "run_10"),
+        mode="copilot",
+    )
+    assert res.exit_code == 0, res.problems
+    assert res.valid is True
+    assert res.problems == []
+    assert res.limit_violations == []
+
+
+def test_official_harness_ai_only_and_zero_turn_termination(tmp_path):
+    ai_script = tmp_path / "ai_only.json"
+    ai_script.write_text(json.dumps({
+        "notes_after_each_turn": True,
+        "turns": [{"question": None, "answer": f"Detailed technical answer {i}."} for i in range(10)],
+    }))
+    res_ai = harness_run(
+        Copilot(),
+        candidate=str(CANDIDATE_02),
+        script=str(ai_script),
+        out_dir=str(tmp_path / "run_ai"),
+        mode="ai_only",
+    )
+    assert res_ai.exit_code == 0, res_ai.problems
+    assert res_ai.valid is True
+    assert res_ai.problems == []
+
+    empty_script = tmp_path / "empty.json"
+    empty_script.write_text(json.dumps({"notes_after_each_turn": False, "turns": []}))
+    res_empty = harness_run(
+        Copilot(),
+        candidate=str(CANDIDATE_01),
+        script=str(empty_script),
+        out_dir=str(tmp_path / "run_empty"),
+        mode="copilot",
+    )
+    assert res_empty.exit_code == 0, res_empty.problems
+    assert res_empty.valid is True
+
+
+def test_official_harness_repro_two_runs_identical(tmp_path):
+    out1 = tmp_path / "r1"
+    out2 = tmp_path / "r2"
+    r1 = harness_run(Copilot(), candidate=str(CANDIDATE_01), script=str(DEMO_SCRIPT), out_dir=str(out1), mode="copilot")
+    r2 = harness_run(Copilot(), candidate=str(CANDIDATE_01), script=str(DEMO_SCRIPT), out_dir=str(out2), mode="copilot")
+    assert r1.exit_code == 0 and r2.exit_code == 0
+    for name in ("brief.json", "notes.json", "report.json"):
+        assert (out1 / name).read_text() == (out2 / name).read_text()
+    t1 = json.loads((out1 / "transcript.json").read_text())["calls"]
+    t2 = json.loads((out2 / "transcript.json").read_text())["calls"]
+    assert [(c["method"], c["result"]) for c in t1] == [(c["method"], c["result"]) for c in t2]
