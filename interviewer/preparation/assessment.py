@@ -22,6 +22,11 @@ def _paths(chunks, name):
     return next((chunk for chunk in chunks if PurePosixPath(chunk.citation.path).name == name), None)
 
 
+def _is_test(path: str) -> bool:
+    posix = PurePosixPath(path)
+    return "test" in posix.name.casefold() or any(part in {"tests", "test"} for part in posix.parts[:-1])
+
+
 def _imports(chunks, module):
     return next((chunk for chunk in chunks if any(
         symbol.kind == "import" and (symbol.name.casefold() == module or
@@ -160,6 +165,50 @@ def check_claims(quotes: list[str], chunks: list[CodeChunk], build: BuildSummary
             docker = _paths(chunks, "Dockerfile")
             if docker and re.search(r"(?im)^\s*FROM\s+\S+", docker.text):
                 facts.append(("The repository contains a Dockerfile with a base image.", docker.citation))
+        if re.search(r"\b(?:paise|cents|integer\s+(?:money|currency|prices?)|minor\s+units)\b", check.claim, re.IGNORECASE):
+            money_chunk = next(
+                (
+                    c for c in chunks
+                    if not _is_test(c.citation.path)
+                    and re.search(r"\b(?:price_?paise|amount_?paise|price_?cents|cents)\b", c.text, re.IGNORECASE)
+                ),
+                None,
+            )
+            if money_chunk:
+                facts.append(("The repository stores monetary values in integer minor units.", money_chunk.citation))
+        if re.search(r"\b(?:http|rest|api\s+server|endpoints?)\b", check.claim, re.IGNORECASE):
+            http_chunk = next(
+                (
+                    c for c in chunks
+                    if not _is_test(c.citation.path)
+                    and re.search(r"\b(?:HttpServer|ThreadingHTTPServer|BaseHTTPRequestHandler|createServer|FastAPI|Flask)\b", c.text)
+                ),
+                None,
+            )
+            if http_chunk:
+                facts.append(("The repository implements an HTTP server or endpoint handler.", http_chunk.citation))
+        if re.search(r"\b(?:jsonl|append-only)\b", check.claim, re.IGNORECASE):
+            jsonl_chunk = next(
+                (
+                    c for c in chunks
+                    if not _is_test(c.citation.path)
+                    and re.search(r"(?:\.jsonl|append|open\([^)]*['\"]a['\"])", c.text, re.IGNORECASE)
+                ),
+                None,
+            )
+            if jsonl_chunk:
+                facts.append(("The repository persists records using file/JSONL storage.", jsonl_chunk.citation))
+        if re.search(r"\bsqlite\b", check.claim, re.IGNORECASE):
+            sql_chunk = next(
+                (
+                    c for c in chunks
+                    if not _is_test(c.citation.path)
+                    and re.search(r"\b(?:sqlite3|CREATE\s+TABLE)\b", c.text, re.IGNORECASE)
+                ),
+                None,
+            )
+            if sql_chunk:
+                facts.append(("The repository uses SQLite / SQL table storage.", sql_chunk.citation))
         for statement, citation in facts:
             if statement.casefold() in observed:
                 continue

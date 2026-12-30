@@ -13,11 +13,28 @@ K1 = 1.2
 B = 0.75
 
 
+def _singularize(word: str) -> str:
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 4 and word.endswith("ses"):
+        return word[:-2]
+    if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]
+    return word
+
+
 def tokens(text: str) -> set[str]:
     result = set()
     for word in WORD.findall(text):
-        result.add(word.casefold())
-        result.update(part.casefold() for sub in word.split("_") for part in CAMEL.split(sub) if part)
+        low = word.casefold()
+        result.add(low)
+        result.add(_singularize(low))
+        for sub in word.split("_"):
+            for part in CAMEL.split(sub):
+                if part:
+                    p_low = part.casefold()
+                    result.add(p_low)
+                    result.add(_singularize(p_low))
     return result
 
 
@@ -42,6 +59,7 @@ class BM25:
             return []
         scores = defaultdict(float)
         exact_terms = {w.casefold() for w in WORD.findall(query) if len(w) >= 3}
+        query_toks = {t for t in tokens(query) if len(t) >= 3}
         for term in sorted(tokens(query)):
             postings = self.postings.get(term, {})
             count = len(postings)
@@ -54,9 +72,19 @@ class BM25:
         for chunk_id in list(scores):
             chunk = self.chunks[chunk_id]
             stem = PurePosixPath(chunk.citation.path).stem.casefold()
-            if stem in exact_terms:
+            stem_hit = stem in exact_terms
+            if stem_hit:
                 scores[chunk_id] += 6.0
-            if any(sym.kind != "import" and sym.name.casefold() in exact_terms for sym in chunk.symbols):
-                scores[chunk_id] += 4.0
+            sym_hit = any(
+                sym.kind != "import" and (
+                    sym.name.casefold() in exact_terms
+                    or sym.name.casefold() in query_toks
+                )
+                for sym in chunk.symbols
+            )
+            if sym_hit:
+                scores[chunk_id] += 5.0
+            if stem_hit and sym_hit:
+                scores[chunk_id] += 3.0
         ranked = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))[:limit]
         return [(self.chunks[chunk_id], scores[chunk_id]) for chunk_id in ranked]

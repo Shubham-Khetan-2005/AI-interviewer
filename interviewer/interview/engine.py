@@ -81,6 +81,14 @@ def _is_test_path(path: str) -> bool:
     return "test" in posix.name.casefold() or any(part in {"tests", "test"} for part in posix.parts[:-1])
 
 
+def _is_trivial_chunk(chunk: CodeChunk) -> bool:
+    posix = PurePosixPath(chunk.citation.path)
+    if posix.name.casefold() in {"__init__.py", "__main__.py", "setup.py"}:
+        return True
+    non_import_symbols = [s for s in chunk.symbols if s.kind != "import"]
+    return len(non_import_symbols) == 0 and len(chunk.text.strip().splitlines()) <= 12
+
+
 class DeterministicQuestionGenerator:
     """Model-independent question generator grounded in Preparation artifacts."""
 
@@ -274,6 +282,9 @@ class InterviewSession:
         self.fallback_count: int = 0
         self.fallback_reasons: list[str] = []
         self.stopping_reason: str | None = None
+        self.initial_precomputed_count: int = 0
+        self.questions_consumed_from_bank: int = 0
+        self.prep_timings: dict[str, float] = {}
 
         self.verified_notes: list[NoteItem] = []
         self.contradicted_notes: list[NoteItem] = []
@@ -350,6 +361,7 @@ class InterviewSession:
         # Keep non-test implementation code prioritized, preserving BM25 relevance (-adjusted_score).
         citable.sort(key=lambda item: (
             _is_test_path(item[0].citation.path),
+            _is_trivial_chunk(item[0]) if prefer_unused else False,
             -item[1],
             item[0].id,
         ))
@@ -469,6 +481,7 @@ class InterviewSession:
         if slot_idx in self.precomputed and not (slot.asked_count > 0 and slot.follow_ups < 2):
             pre_sugg, pre_chunks, pre_points = self.precomputed.pop(slot_idx)
             if pre_sugg.question and not self._is_duplicate_question(pre_sugg.question):
+                self.questions_consumed_from_bank += 1
                 self.pending_suggestion = pre_sugg
                 self.pending_slot_index = slot_idx
                 self.pending_chunks = pre_chunks
@@ -551,6 +564,7 @@ class InterviewSession:
         for pre_idx, (pre_sugg, pre_chunks, pre_points) in list(self.precomputed.items()):
             if pre_sugg.question and not self._is_duplicate_question(pre_sugg.question):
                 self.precomputed.pop(pre_idx)
+                self.questions_consumed_from_bank += 1
                 self.pending_suggestion = pre_sugg
                 self.pending_slot_index = pre_idx
                 self.pending_chunks = pre_chunks
@@ -582,9 +596,11 @@ class InterviewSession:
             alt_loc = f"{alt_chunk.citation.path}:{alt_chunk.citation.start_line}-{alt_chunk.citation.end_line}"
             alt_q = f"In {slot.project or 'this project'}, how does {alt_loc} handle errors or edge cases?"
             alt_ev = [alt_chunk.citation]
+            pending_alt_chunks = [alt_chunk]
         else:
             alt_q = f"Which specific module or commit in {slot.project or 'this project'} best demonstrates your {slot.area} choices?"
             alt_ev = list(evidence)
+            pending_alt_chunks = chunks
         self.fallback_count += 1
         self.fallback_reasons.append(f"suggest_turn_{self.questions_asked + 1}:varied_mechanism_fallback")
         suggestion = Suggestion(
@@ -596,11 +612,11 @@ class InterviewSession:
         )
         self.pending_suggestion = suggestion
         self.pending_slot_index = slot_idx
-        self.pending_chunks = chunks
+        self.pending_chunks = pending_alt_chunks
         self.pending_expected_points = ()
         return suggestion
 
-    def precompute_top_slots(self, max_slots: int = 10, *, deadline_seconds: float = 45.0) -> int:
+    def precompute_top_slots(self, max_slots: int = 10, *, deadline_seconds: float = 200.0) -> int:
         if max_slots <= 0:
             return 0
         deadline = monotonic() + deadline_seconds
@@ -661,6 +677,7 @@ class InterviewSession:
                 count += 1
         finally:
             self.used_paths = saved_paths
+        self.initial_precomputed_count = max(self.initial_precomputed_count, len(self.precomputed))
         return count
 
     def _classify_custom_question(self, question: str) -> tuple[Area, str | None, list[str], list[CodeChunk]]:
@@ -960,8 +977,18 @@ class InterviewSession:
         if ownership_claims >= 1 and verified_turns >= 2 and contradicted_turns == 0:
             if require_project_coverage:
                 citable_projects = {p.name for p in self.preparation.brief.projects if p.repo}
-                assessed_projects = {t.project for t in turns if t.project in citable_projects}
-                if len(citable_projects) >= 2 and len(assessed_projects) < 2:
+                verified_projects = {
+                    t.project
+                    for t in turns
+                    if t.project in citable_projects
+                    and any(
+                        c.get("status") == "verified"
+                        and c.get("relevant_to_question", True)
+                        and c.get("evidence_count", 0) > 0
+                        for c in t.claims
+                    )
+                }
+                if len(citable_projects) >= 2 and len(verified_projects) < 2:
                     return "Inconclusive", []
             return "Author", evidence
         return "Inconclusive", []
@@ -993,6 +1020,11 @@ class InterviewSession:
         if self.awaiting_record:
             raise RuntimeError("Cannot call report() between asked() and record().")
         self.completed = True
+        if self.stopping_reason is None:
+            if self.questions_asked >= self.budget:
+                self.stopping_reason = f"budget_exhausted_{self.budget}"
+            else:
+                self.stopping_reason = "interview_completed"
 
         verdict, overall_evidence = self._derive_verdict(self.turns, require_project_coverage=True)
 

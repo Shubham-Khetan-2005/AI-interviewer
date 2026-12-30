@@ -70,9 +70,13 @@ def _coherent_answer_for_question(question: str, cand_id: str, turn: int) -> str
         if "store" in q or "jsonl" in q or "persist" in q or "selfchat" in q:
             return "I implemented selfchat.store.Store as an append-only JSONL file (~/.selfchat.jsonl) so corrupted trailing lines are skipped safely on all()."
         return "I don't recall the exact implementation details of that module without checking."
-    if "payment" in q or "refund" in q or "wallet" in q:
+    if "json.java" in q or ("json" in q and "apiserver" not in q and "route" not in q):
+        return "Json.java implements a zero-dependency recursive-descent JSON parser and serializer handling objects, arrays, strings, numbers, booleans, and null."
+    if "payment" in q or "refund" in q:
         return "I implemented PaymentService.pay to check OrderStatus.PLACED and call wallet.debit with totalPaise before setting PAID, and refund resets paidPaise to 0 after wallet.topUp."
-    if "apiserver" in q or "http" in q or "rest" in q or "route" in q or "json" in q:
+    if "wallet" in q:
+        return "Wallet.java stores each student's balance in integer balancePaise and provides topUp and debit methods that reject insufficient funds."
+    if "apiserver" in q or "http" in q or "rest" in q or "route" in q:
         return "ApiServer uses com.sun.net.httpserver.HttpServer with a fixed 4-thread pool and dispatches Route handlers by path prefix using Json helpers."
     if "menu" in q or "veg" in q or "paise" in q:
         return "MenuSearch filters MenuItem records (which store integer pricePaise) by vegOnly, maxPricePaise, and category, then ranks across nameStarts, nameHas, and categoryHas."
@@ -210,6 +214,7 @@ def main():
                 stop_server(process)
                 raise
         warmup_ok = client.warmup(timeout=20.0)
+        initial_warmup_error = client.last_warmup_error
         try:
             commit_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         except Exception:
@@ -232,7 +237,7 @@ def main():
                 },
                 "run_root": str(run_root),
                 "eval_only": args.eval_only,
-                "startup": {**startup.__dict__, "warmup_ok": warmup_ok, "warmup_error": client.last_warmup_error},
+                "startup": {**startup.__dict__, "warmup_ok": warmup_ok, "warmup_error": initial_warmup_error},
                 "controlled_qa_passed": sum(1 for c in controlled_qa if c["passed"]),
                 "controlled_qa_total": len(controlled_qa),
                 "controlled_qa": controlled_qa,
@@ -257,7 +262,11 @@ def main():
                     "problems": res.problems,
                     "questions_asked": copilot.session.questions_asked if copilot.session else None,
                     "stopping_reason": copilot.session.stopping_reason if copilot.session else None,
+                    "initial_precomputed_count": copilot.session.initial_precomputed_count if copilot.session else 0,
+                    "questions_consumed_from_bank": copilot.session.questions_consumed_from_bank if copilot.session else 0,
+                    "remaining_precomputed_count": len(copilot.session.precomputed) if copilot.session else 0,
                     "precomputed_count": len(copilot.session.precomputed) if copilot.session else 0,
+                    "prep_timings": dict(copilot.session.prep_timings) if copilot.session else {},
                     "fallback_count": copilot.session.fallback_count if copilot.session else 0,
                     "fallback_reasons": list(copilot.session.fallback_reasons) if copilot.session else [],
                     "verdict": report_data["verdict"] if report_data else None,
@@ -291,7 +300,11 @@ def main():
                         "fallback_reasons": list(copilot.session.fallback_reasons) if copilot.session else [],
                         "questions_asked": copilot.session.questions_asked if copilot.session else None,
                         "stopping_reason": copilot.session.stopping_reason if copilot.session else None,
+                        "initial_precomputed_count": copilot.session.initial_precomputed_count if copilot.session else 0,
+                        "questions_consumed_from_bank": copilot.session.questions_consumed_from_bank if copilot.session else 0,
+                        "remaining_precomputed_count": len(copilot.session.precomputed) if copilot.session else 0,
                         "precomputed_count": len(copilot.session.precomputed) if copilot.session else 0,
+                        "prep_timings": dict(copilot.session.prep_timings) if copilot.session else {},
                         "verdict": report_data["verdict"] if report_data else None,
                         "measure": run_measure.__dict__,
                         "latency": latency,

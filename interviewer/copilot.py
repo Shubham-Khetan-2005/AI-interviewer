@@ -1,10 +1,13 @@
 """Notebook-compatible adapter for preparation and Phase 2 interview orchestration."""
+from time import monotonic
+
 from .inference import LocalModel
 from .interview.contracts import AnswerEvaluator, QuestionGenerator
 from .interview.engine import InterviewSession
 from .interview.llm import ReferenceAnswerEvaluator, ReferenceQuestionGenerator
 from .preparation.contracts import StartParams
 from .preparation.engine import Preparation, PreparationEngine
+from .preparation.understanding import summarize_project_understanding
 from .ranking import rank_candidates
 
 
@@ -45,14 +48,42 @@ class Copilot:
         return self.session
 
     def start(self, resume, repos, job_description, build_results, mode):
+        t0 = monotonic()
         params = StartParams.model_validate({
             "resume": resume, "repos": repos, "job_description": job_description,
             "build_results": build_results, "mode": mode,
         })
+        t_prep = monotonic()
         prepared = self.engine.prepare(params)
+        prep_timings: dict[str, float] = {"prepare_seconds": round(monotonic() - t_prep, 3)}
         self.preparation = prepared
+
         if self.model is not None and hasattr(self.model, "warmup"):
+            t_warm = monotonic()
             self.model.warmup()
+            prep_timings["warmup_seconds"] = round(monotonic() - t_warm, 3)
+
+        t_und = monotonic()
+        for proj in prepared.brief.projects:
+            prep_repo = prepared.repositories.get(proj.repo) if proj.repo else None
+            understanding = summarize_project_understanding(
+                proj,
+                prep_repo,
+                model=self.model,
+                timeout_seconds=20.0,
+            )
+            proj.overview = understanding.overview
+            seen_texts = {s.text.casefold() for s in proj.statements}
+            merged = list(understanding.statements)
+            for orig in proj.statements:
+                if orig.text.casefold() not in {s.text.casefold() for s in merged}:
+                    merged.append(orig)
+            if merged:
+                proj.statements = merged[:10]
+            elif not seen_texts:
+                proj.statements = []
+        prep_timings["understanding_seconds"] = round(monotonic() - t_und, 3)
+
         self.session = InterviewSession(
             prepared,
             params.mode,
@@ -60,7 +91,11 @@ class Copilot:
             answer_evaluator=self.answer_evaluator,
         )
         if self.model is not None and self.precompute_slots > 0:
-            self.session.precompute_top_slots(max_slots=self.precompute_slots)
+            t_pre = monotonic()
+            self.session.precompute_top_slots(max_slots=self.precompute_slots, deadline_seconds=200.0)
+            prep_timings["precompute_seconds"] = round(monotonic() - t_pre, 3)
+        prep_timings["total_start_seconds"] = round(monotonic() - t0, 3)
+        self.session.prep_timings = prep_timings
         return prepared.brief.harness_dict()
 
     def suggest(self) -> dict:

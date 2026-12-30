@@ -1453,3 +1453,181 @@ def test_ranking_distinguishes_missing_evidence_from_low_demonstrated_skill():
     ])
     assert ranked["ranking"][0]["candidate"] == "low"
     assert "0/3 skills, 0/1 JD reqs assessed" in ranked["ranking"][1]["reason"]
+
+
+def test_menusearch_partial_and_offtopic_not_coerced_to_contradicted(tmp_path):
+    from interviewer.interview.contracts import EvaluationContext
+    from interviewer.interview.llm import ReferenceAnswerEvaluator, ReferenceEvaluationSchema
+
+    class PartialModel:
+        def __init__(self, schema_obj):
+            self.schema_obj = schema_obj
+
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            return self.schema_obj
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot")
+    chunks = copilot.session._citable_chunks("campus-eats", "MenuSearch filter vegOnly maxPricePaise", limit=3)
+
+    # 1. MenuSearch partial answer with "does not " in reason must NOT become contradicted.
+    partial_ev = ReferenceAnswerEvaluator(PartialModel(ReferenceEvaluationSchema(
+        candidate_quote="MenuSearch filters items by vegOnly and maxPricePaise",
+        evidence_id="C1",
+        code_observation="MenuSearch.search filters by vegOnly and maxPricePaise and ranks results.",
+        verdict="partially_correct",
+        has_incorrect_or_contradicted_claim=False,
+        is_ownership_evidence=False,
+        level=2,
+        matched_point="Filter logic",
+        follow_up="How does MenuSearch rank matching items?",
+        reason="The candidate correctly identifies the filters but does not address ranking logic.",
+    ))).evaluate(EvaluationContext(
+        turn=1, question="How does MenuSearch filter and rank matching menu items?",
+        answer="MenuSearch filters items by vegOnly and maxPricePaise.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
+    ))
+    assert len(partial_ev.verified_notes) == 1
+    assert len(partial_ev.contradicted_notes) == 0
+    assert partial_ev.claims[0]["status"] == "verified"
+    assert partial_ev.claims[0]["demonstrated_level"] == 2
+
+    # 2. Off-topic / irrelevant answer must NOT become contradicted.
+    irrel_ev = ReferenceAnswerEvaluator(PartialModel(ReferenceEvaluationSchema(
+        candidate_quote="Java compiles to bytecode",
+        evidence_id="C1",
+        code_observation="MenuSearch filters menu items.",
+        verdict="irrelevant",
+        has_incorrect_or_contradicted_claim=False,
+        is_ownership_evidence=False,
+        level=0,
+        matched_point="none",
+        follow_up="Can you explain MenuSearch filtering?",
+        reason="The answer does not address MenuSearch.",
+    ))).evaluate(EvaluationContext(
+        turn=2, question="How does MenuSearch filter and rank matching menu items?",
+        answer="Java compiles to bytecode.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
+    ))
+    assert len(irrel_ev.contradicted_notes) == 0
+    assert len(irrel_ev.verified_notes) == 0
+    assert irrel_ev.claims[0]["status"] == "unclear"
+
+    # 3. Missing code evidence must NOT imply factual conflict.
+    missing_ev = ReferenceAnswerEvaluator(PartialModel(ReferenceEvaluationSchema(
+        candidate_quote="Uses Redis cache",
+        evidence_id="NONE",
+        code_observation="No Redis code in snippet.",
+        verdict="correct",
+        has_incorrect_or_contradicted_claim=False,
+        is_ownership_evidence=False,
+        level=2,
+        matched_point="none",
+        follow_up="",
+        reason="No snippet cited.",
+    ))).evaluate(EvaluationContext(
+        turn=3, question="How does caching work?",
+        answer="Uses Redis cache.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
+    ))
+    assert len(missing_ev.verified_notes) == 0
+    assert len(missing_ev.contradicted_notes) == 0
+    assert missing_ev.claims[0]["status"] == "unclear"
+
+    # 4. Mixed answer (partially_correct=True + has_incorrect_or_contradicted_claim=True) must not verify incorrect part.
+    mixed_ev = ReferenceAnswerEvaluator(PartialModel(ReferenceEvaluationSchema(
+        candidate_quote="Filters by vegOnly and stores prices as floats",
+        evidence_id="C1",
+        code_observation="MenuItem stores integer pricePaise.",
+        verdict="partially_correct",
+        has_incorrect_or_contradicted_claim=True,
+        is_ownership_evidence=False,
+        level=2,
+        matched_point="none",
+        follow_up="What type stores prices?",
+        reason="One part conflicts with integer pricePaise.",
+    ))).evaluate(EvaluationContext(
+        turn=4, question="How does MenuSearch handle prices?",
+        answer="Filters by vegOnly and stores prices as floats.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
+    ))
+    assert len(mixed_ev.verified_notes) == 0
+    assert len(mixed_ev.contradicted_notes) == 1
+    assert mixed_ev.claims[0]["status"] == "contradicted"
+
+
+def test_retrieval_preserves_refund_body_and_pricepaise_chunks(tmp_path):
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot")
+    price_chunks = copilot.session._citable_chunks("campus-eats", "How are menu prices and currency stored?", limit=3)
+    assert any("pricePaise" in c.text for c in price_chunks)
+
+    refund_chunks = copilot.session._citable_chunks("campus-eats", "PaymentService refund paidPaise", limit=3)
+    assert any("PaymentService.java" in c.citation.path and "refund" in c.text for c in refund_chunks)
+
+
+def test_multi_project_verified_coverage_required_for_author_and_bank_metrics(tmp_path):
+    from interviewer.interview.llm import ReferenceAnswerEvaluator, ReferenceEvaluationSchema
+
+    class ProjectCoverageModel:
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            self.calls += 1
+            if self.calls <= 2:
+                return ReferenceEvaluationSchema(
+                    candidate_quote="I implemented PaymentService.refund resetting paidPaise to 0",
+                    evidence_id="C1",
+                    code_observation="PaymentService.refund resets paidPaise to 0.",
+                    verdict="correct",
+                    has_incorrect_or_contradicted_claim=False,
+                    is_ownership_evidence=(self.calls == 1),
+                    level=3,
+                    matched_point="Refund logic",
+                    follow_up="",
+                    reason="Matches PaymentService.refund.",
+                )
+            return ReferenceEvaluationSchema(
+                candidate_quote="I don't recall",
+                evidence_id="NONE",
+                code_observation="No concrete claim.",
+                verdict="unclear",
+                has_incorrect_or_contradicted_claim=False,
+                is_ownership_evidence=False,
+                level=0,
+                matched_point="Splitkar",
+                follow_up="Which file handles Splitkar?",
+                reason="No concrete technical claim.",
+            )
+
+    copilot = _start_copilot(
+        tmp_path, CANDIDATE_02, "copilot",
+        answer_evaluator=ReferenceAnswerEvaluator(ProjectCoverageModel()),
+        precompute_slots=0,
+    )
+    assert "prepare_seconds" in copilot.session.prep_timings
+    assert copilot.session.initial_precomputed_count == 0
+
+    # Two verified turns on Campus Eats, one unclear turn on Splitkar -> Splitkar has 0 verified turns -> Inconclusive.
+    copilot.suggest()
+    copilot.asked("Why did you reset paidPaise in Campus Eats PaymentService.refund?")
+    copilot.record("I implemented PaymentService.refund resetting paidPaise to 0.")
+    copilot.suggest()
+    copilot.asked("How does Campus Eats PaymentService.pay work?")
+    copilot.record("I implemented PaymentService.refund resetting paidPaise to 0.")
+    copilot.suggest()
+    copilot.asked("How does Splitkar settle expenses?")
+    copilot.record("I don't recall.")
+
+    report = copilot.report()
+    assert report["verdict"] == "Inconclusive"
+    assert copilot.session.stopping_reason == "interview_completed"
+
+
+def test_coherent_benchmark_json_answer_and_uncertainty():
+    from bench.interview_t4 import _coherent_answer_for_question
+
+    json_ans = _coherent_answer_for_question("How does Json.java parse nested objects?", "candidate_02", 1)
+    assert "Json.java" in json_ans and "ApiServer" not in json_ans
+
+    uncertain = _coherent_answer_for_question("How does WebSocket frame compression work?", "candidate_02", 3)
+    assert "don't recall" in uncertain.casefold()

@@ -317,3 +317,54 @@ def test_python_fallback_remains_explicit(monkeypatch):
     java = parser.parse("demo", Source("Main.java", "java", b"class Main {}", True))
     assert python.parser == "python-ast" and python.chunks
     assert java.parser == "unavailable" and not java.chunks
+
+
+def test_project_understanding_and_compound_claim_decomposition(tmp_path):
+    from interviewer.preparation.assessment import check_claims
+    from interviewer.preparation.contracts import ProjectBrief
+    from interviewer.preparation.engine import PreparedRepository
+    from interviewer.preparation.understanding import (
+        ProjectUnderstandingSchema, UnderstandingBullet, summarize_project_understanding,
+    )
+
+    parser = SourceParser(allow_python_fallback=True)
+    app_code = (
+        b"import sqlite3\n"
+        b"class BillingHandler(BaseHTTPRequestHandler):\n"
+        b"    def create_order(self, price_paise: int):\n"
+        b"        # append-only .jsonl audit log\n"
+        b"        return price_paise\n"
+    )
+    parsed = parser.parse("billing", Source("billing/server.py", "python", app_code, True))
+    checks = check_claims(
+        ["- Built an HTTP REST API storing prices in integer paise with SQLite and append-only JSONL logs, cutting latency 40%."],
+        parsed.chunks,
+        None,
+    )
+    statuses = {c.claim: c.status for c in checks}
+    assert any("unverifiable" == c.status for c in checks)  # Original compound/perf claim remains unverifiable.
+    assert statuses.get("The repository stores monetary values in integer minor units.") == "verified"
+    assert statuses.get("The repository implements an HTTP server or endpoint handler.") == "verified"
+    assert statuses.get("The repository persists records using file/JSONL storage.") == "verified"
+    assert statuses.get("The repository uses SQLite / SQL table storage.") == "verified"
+
+    class MockUnderstandingModel:
+        def generate(self, instruction, data, output, *, timeout=None):
+            return ProjectUnderstandingSchema(
+                purpose="Handles billing requests using integer minor units.",
+                modules=[
+                    UnderstandingBullet(text="BillingHandler processes HTTP requests.", evidence_ids=["C1"]),
+                    UnderstandingBullet(text="Hallucinated Redis worker.", evidence_ids=["C99"]),
+                ],
+                workflows=[],
+                constraints=[],
+            )
+
+    repo = make_repo(tmp_path, "billing", {"billing/server.py": app_code.decode()})
+    inspected = inspect_repository(repo, float("inf"))
+    prep_repo = PreparedRepository(repository=inspected, parsed=[parsed], chunks=parsed.chunks, build=None, matches=[])
+    pb = ProjectBrief(name="Billing", repo="billing", overview="Python repo.", relevance="Matches backend.", build_status="unknown", claims=[], statements=[])
+    understanding = summarize_project_understanding(pb, prep_repo, model=MockUnderstandingModel())
+    assert understanding.used_llm is True
+    assert any("BillingHandler" in s.text for s in understanding.statements)
+    assert not any("Redis" in s.text for s in understanding.statements)
