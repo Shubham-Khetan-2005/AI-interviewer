@@ -368,7 +368,10 @@ def test_llm_question_and_evaluation_with_citation_validation_and_adaptive_follo
     notes2 = copilot.notes()
     assert len(notes2["verified"]) == 1
     assert len(notes2["contradicted"]) == 1
-    assert all(ev["type"] == "code" for item in notes2["verified"] for ev in item["evidence"])
+    assert all(
+        any(ev["type"] == "code" for ev in item["evidence"]) and any(ev["type"] == "answer" for ev in item["evidence"])
+        for item in notes2["verified"]
+    )
 
 
 def test_llm_timeout_or_error_falls_back_safely(tmp_path):
@@ -787,10 +790,11 @@ def test_level_4_extension_and_full_evidence_path_in_report(tmp_path):
     for q in (
         "How did you implement PaymentService in Campus Eats and how would you extend it for concurrency?",
         "How would you extend Campus Eats REST basics and Java concurrency for 10x traffic?",
+        "How does Splitkar settle group expenses?",
     ):
         copilot.suggest()
         copilot.asked(q)
-        copilot.record("I implemented PaymentService with integer paise and would add per-wallet locks and idempotency keys.")
+        copilot.record("I implemented PaymentService with integer paise and Splitkar greedy settlement, and would add per-wallet locks and idempotency keys.")
 
     report = copilot.report()
     assert report["verdict"] == "Author"
@@ -1222,3 +1226,230 @@ def test_coherent_interview_passes_official_validator(tmp_path):
     assert res["exit_code"] == 0, res["problems"]
     assert res["valid"] is True
     assert res["problems"] == []
+
+
+def test_shared_benchmark_fixtures_and_mixed_case():
+    from bench.eval_compare_t4 import CASES as EVAL_CASES
+    from bench.interview_t4 import SHARED_QA_CASES
+
+    assert SHARED_QA_CASES is EVAL_CASES
+    names = {c["name"] for c in SHARED_QA_CASES}
+    assert "mixed_correct_and_incorrect" in names
+    assert len(SHARED_QA_CASES) == 11
+
+
+def test_mixed_answer_irrelevant_citation_and_followup_sanitization(tmp_path):
+    from interviewer.interview.contracts import EvaluationContext
+    from interviewer.interview.llm import ReferenceAnswerEvaluator, ReferenceEvaluationSchema
+
+    class MixedAndBadFollowupModel:
+        def __init__(self, reply: ReferenceEvaluationSchema):
+            self.reply = reply
+
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            return self.reply
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot")
+    chunks = copilot.session._citable_chunks("campus-eats", "PaymentService", limit=3)
+
+    # Mixed correct + incorrect answer must NOT be verified, and declarative follow-up is sanitized.
+    mixed_res = ReferenceAnswerEvaluator(MixedAndBadFollowupModel(ReferenceEvaluationSchema(
+        candidate_quote="PaymentService.pay checks OrderStatus.PLACED and charges floating-point dollars",
+        evidence_id="C1",
+        code_observation="PaymentService uses integer paise, not floating-point dollars.",
+        verdict="correct",
+        has_incorrect_or_contradicted_claim=True,
+        is_ownership_evidence=False,
+        level=2,
+        matched_point="OrderStatus.PLACED check",
+        follow_up="Candidate mixed up currency units",  # Declarative statement, not a real question!
+        reason="Mixed correct check with wrong currency.",
+    ))).evaluate(EvaluationContext(
+        turn=1, question="How does PaymentService.pay charge orders?",
+        answer="PaymentService.pay checks OrderStatus.PLACED and charges floating-point dollars.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
+    ))
+    assert mixed_res.verified_notes == []
+    assert len(mixed_res.contradicted_notes) == 1
+    assert mixed_res.follow_up is not None and mixed_res.follow_up.endswith("?")
+    assert not mixed_res.follow_up.startswith("Candidate ")
+
+    # Irrelevant but valid citation -> 0 verified, 0 contradicted, needs_follow_up=True.
+    irr_res = ReferenceAnswerEvaluator(MixedAndBadFollowupModel(ReferenceEvaluationSchema(
+        candidate_quote="NotificationService tracks unread counts",
+        evidence_id="C1",
+        code_observation="ApiServer dispatches HTTP routes.",
+        verdict="irrelevant",
+        has_incorrect_or_contradicted_claim=False,
+        is_ownership_evidence=False,
+        level=0,
+        matched_point="NotificationService inbox",
+        follow_up="How does ApiServer route HTTP requests?",
+        reason="Off-topic for ApiServer.",
+    ))).evaluate(EvaluationContext(
+        turn=1, question="How does ApiServer route HTTP requests?",
+        answer="NotificationService tracks unread counts.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
+    ))
+    assert irr_res.verified_notes == []
+    assert irr_res.contradicted_notes == []
+    assert irr_res.needs_follow_up is True
+
+
+def test_semantic_duplicate_detection_and_multi_project_budget_reservation(tmp_path):
+    from interviewer.interview.engine import _is_semantically_similar
+    from interviewer.interview.llm import ReferenceAnswerEvaluator, ReferenceEvaluationSchema
+
+    assert _is_semantically_similar(
+        "How does PaymentService handle order payments?",
+        "How does PaymentService process order payments?",
+    )
+
+    class AlwaysVagueModel:
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            return ReferenceEvaluationSchema(
+                candidate_quote="it works fine",
+                evidence_id="C1",
+                code_observation="Too vague.",
+                verdict="unclear",
+                has_incorrect_or_contradicted_claim=False,
+                is_ownership_evidence=False,
+                level=0,
+                matched_point="Vague",
+                follow_up="Which exact method handles this?",
+                reason="Too vague.",
+            )
+
+    copilot = _start_copilot(
+        tmp_path, CANDIDATE_02, "copilot",
+        answer_evaluator=ReferenceAnswerEvaluator(AlwaysVagueModel()),
+        precompute_slots=0,
+    )
+    for _ in range(10):
+        s = copilot.suggest()
+        assert s["question"] is not None
+        copilot.asked(s["question"])
+        copilot.record("It works fine.")
+
+    # Budget reservation must ensure both Campus Eats and Splitkar are covered despite repeated vague answers!
+    assert "Campus Eats" in copilot.session.covered_projects
+    assert "Splitkar" in copilot.session.covered_projects
+
+
+def test_notes_include_answer_ref_and_unassessed_project_prevents_author_verdict(tmp_path):
+    from interviewer.interview.llm import ReferenceAnswerEvaluator, ReferenceEvaluationSchema
+
+    class AlternatingEvalModel:
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            self.calls += 1
+            if self.calls == 1:
+                return ReferenceEvaluationSchema(
+                    candidate_quote="I implemented PaymentService.refund to reset paidPaise to 0",
+                    evidence_id="C1",
+                    code_observation="PaymentService.refund resets paidPaise to 0 after wallet.topUp.",
+                    verdict="correct",
+                    has_incorrect_or_contradicted_claim=False,
+                    is_ownership_evidence=True,
+                    level=3,
+                    matched_point="Refund idempotency guard",
+                    follow_up="",
+                    reason="Matches PaymentService.refund.",
+                )
+            if self.calls == 2:
+                return ReferenceEvaluationSchema(
+                    candidate_quote="PaymentService.pay checks OrderStatus.PLACED",
+                    evidence_id="C1",
+                    code_observation="PaymentService.pay checks PLACED.",
+                    verdict="correct",
+                    has_incorrect_or_contradicted_claim=False,
+                    is_ownership_evidence=False,
+                    level=2,
+                    matched_point="Order status check",
+                    follow_up="",
+                    reason="Matches PaymentService.pay.",
+                )
+            return ReferenceEvaluationSchema(
+                candidate_quote="stores floating-point dollars",
+                evidence_id="C1",
+                code_observation="MenuItem stores integer pricePaise, not floating-point dollars.",
+                verdict="contradicted",
+                has_incorrect_or_contradicted_claim=True,
+                is_ownership_evidence=False,
+                level=0,
+                matched_point="Currency unit",
+                follow_up="What unit does MenuItem use?",
+                reason="Contradicts integer pricePaise.",
+            )
+
+    copilot = _start_copilot(
+        tmp_path, CANDIDATE_02, "copilot",
+        answer_evaluator=ReferenceAnswerEvaluator(AlternatingEvalModel()),
+        precompute_slots=0,
+    )
+    # Turn 1 (ownership) + Turn 2 (understanding) on Campus Eats ONLY (Splitkar left unassessed).
+    copilot.suggest()
+    copilot.asked("Why did you reset paidPaise to 0 in Campus Eats PaymentService.refund?")
+    copilot.record("I implemented PaymentService.refund to reset paidPaise to 0.")
+    copilot.suggest()
+    copilot.asked("How does Campus Eats PaymentService.pay validate orders?")
+    copilot.record("PaymentService.pay checks OrderStatus.PLACED.")
+
+    notes = copilot.notes()
+    assert len(notes["verified"]) == 2
+    assert all(any(ev["type"] == "answer" for ev in n["evidence"]) for n in notes["verified"])
+    assert all(any(ev["type"] == "code" for ev in n["evidence"]) for n in notes["verified"])
+
+    # Because Splitkar (2nd citable project) is unassessed, overall verdict must remain Inconclusive!
+    report_unassessed = copilot.report()
+    assert report_unassessed["verdict"] == "Inconclusive"
+
+    # Turn 3 contradicted note also includes AnswerRef + Code!
+    copilot2 = _start_copilot(
+        tmp_path / "c2", CANDIDATE_02, "copilot",
+        answer_evaluator=ReferenceAnswerEvaluator(AlternatingEvalModel()),
+        precompute_slots=0,
+    )
+    for _ in range(3):
+        s = copilot2.suggest()
+        copilot2.asked(s["question"])
+        copilot2.record("I implemented PaymentService.refund to reset paidPaise to 0, PaymentService.pay checks OrderStatus.PLACED, and stores floating-point dollars.")
+    notes2 = copilot2.notes()
+    assert len(notes2["contradicted"]) == 1
+    assert any(ev["type"] == "answer" for ev in notes2["contradicted"][0]["evidence"])
+    assert any(ev["type"] == "code" for ev in notes2["contradicted"][0]["evidence"])
+
+
+def test_ranking_distinguishes_missing_evidence_from_low_demonstrated_skill():
+    from interviewer.ranking import rank_candidates, score_candidate
+
+    low_assessed = {
+        "verdict": "Inconclusive",
+        "skills": {
+            "ownership": {"level": 1, "evidence": []},
+            "understanding": {"level": 1, "evidence": []},
+            "design_reasoning": {"level": 1, "evidence": []},
+        },
+        "job_fit": [{"requirement": "Java", "level": 1, "evidence": []}],
+    }
+    unassessed = {
+        "verdict": "Inconclusive",
+        "skills": {
+            "ownership": {"level": None, "evidence": []},
+            "understanding": {"level": None, "evidence": []},
+            "design_reasoning": {"level": None, "evidence": []},
+        },
+        "job_fit": [{"requirement": "Java", "level": None, "evidence": []}],
+    }
+    s_low = score_candidate("low", low_assessed)
+    s_un = score_candidate("unassessed", unassessed)
+    assert s_low.point_score > s_un.point_score
+    assert s_un.high > s_un.low  # Missing evidence creates explicit upper uncertainty without rewarding point_score.
+    ranked = rank_candidates([
+        {"candidate": "unassessed", "report": unassessed},
+        {"candidate": "low", "report": low_assessed},
+    ])
+    assert ranked["ranking"][0]["candidate"] == "low"
+    assert "0/3 skills, 0/1 JD reqs assessed" in ranked["ranking"][1]["reason"]

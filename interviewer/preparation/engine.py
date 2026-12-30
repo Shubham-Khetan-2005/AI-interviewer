@@ -128,30 +128,53 @@ def _plan(projects, repositories, requirements):
               project=lead.name, evidence=code),
     ]
     ordered_requirements = sorted(requirements, key=lambda req: {"required": 0, "unspecified": 1, "preferred": 2}[req.priority])
-    fit_slots = max(1, QUESTION_BUDGET - len(topics) - min(len(projects) - 1, 3))
+    # Reserve early interleaved slots for secondary projects so they are not starved by job_fit/follow-ups.
+    secondary_topics: list[Topic] = []
+    for project in projects[1:]:
+        secondary = repositories.get(project.repo)
+        example = (_code_anchor(secondary.chunks)
+                   if secondary and secondary.repository.reference == "main" else None)
+        sec_code = [example.citation] if example else []
+        secondary_topics.append(Topic(
+            area="ownership", project=project.name,
+            focus="Clarify responsibility for a specific part of this project.",
+            evidence=sec_code,
+        ))
+        if len(projects) <= 3:
+            secondary_topics.append(Topic(
+                area="understanding", project=project.name,
+                focus="Walk through the core implementation and data flow of this project.",
+                evidence=sec_code,
+            ))
+
+    fit_slots = max(1, QUESTION_BUDGET - len(topics) - len(secondary_topics))
+    fit_topics: list[Topic] = []
     for req in ordered_requirements[:fit_slots]:
         pair = next(((p, match) for p in projects if p.repo in repositories
                      and repositories[p.repo].repository.reference == "main"
                      for match in repositories[p.repo].matches if match.requirement == req), None)
         citations = [pair[1].evidence] if pair else code
-        topics.append(Topic(
+        fit_topics.append(Topic(
             area="job_fit", focus=f"Connect the project implementation to {req.label}.",
             project=pair[0].name if pair else lead.name, requirement_ids=[req.id],
             evidence=[*citations, TextRef(type="job_description", quote=req.quote)],
         ))
     if not ordered_requirements:
-        topics.append(Topic(area="job_fit", focus="Ask which implementation choices transfer to the role.",
-                            project=lead.name, evidence=code))
-    for project in projects[1:]:
-        secondary = repositories.get(project.repo)
-        example = (_code_anchor(secondary.chunks)
-                   if secondary and secondary.repository.reference == "main" else None)
-        topics.append(Topic(area="ownership", project=project.name,
-                            focus="Clarify responsibility for a specific part of this project.",
-                            evidence=[example.citation] if example else []))
-        if len(topics) == QUESTION_BUDGET:
+        fit_topics.append(Topic(area="job_fit", focus="Ask which implementation choices transfer to the role.",
+                                project=lead.name, evidence=code))
+
+    # Interleave: 1st secondary project after first 2 job_fit slots, then alternate remaining.
+    if fit_topics:
+        topics.extend(fit_topics[:2])
+    if secondary_topics:
+        topics.append(secondary_topics[0])
+    for ft in fit_topics[2:]:
+        topics.append(ft)
+    for st in secondary_topics[1:]:
+        if len(topics) >= QUESTION_BUDGET:
             break
-    return topics
+        topics.append(st)
+    return topics[:QUESTION_BUDGET]
 
 
 class PreparationEngine:

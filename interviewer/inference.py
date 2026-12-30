@@ -45,12 +45,15 @@ class LlamaServer:
         self.max_tokens = max_tokens
         self.http = build_opener(ProxyHandler({}), RejectRedirects())
         self.lock = Lock()
+        self.last_warmup_error: str | None = None
 
-    def warmup(self, *, timeout: float = 10.0) -> bool:
+    def warmup(self, *, timeout: float = 20.0) -> bool:
         try:
             self.generate("Return {\"ok\": true}.", "warmup", _Warmup, timeout=timeout)
+            self.last_warmup_error = None
             return True
-        except InferenceError:
+        except InferenceError as exc:
+            self.last_warmup_error = str(exc)
             return False
 
     def generate(self, instruction: str, data: str, output: type[Output], *, timeout: float | None = None) -> Output:

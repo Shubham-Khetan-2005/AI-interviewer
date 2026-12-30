@@ -32,6 +32,26 @@ def _one_line(text: str) -> str:
 _INTERNAL_ID_RE = re.compile(r"\b(?:R\d+|C[1-5])\b[:\s-]*")
 
 
+_SEMANTIC_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "what", "how", "why", "which",
+    "does", "did", "you", "your", "project", "code", "implementation", "in", "on", "of", "to", "a", "an",
+})
+
+
+def _semantic_tokens(text: str) -> set[str]:
+    return {t for t in tokens(text) if len(t) >= 3 and t not in _SEMANTIC_STOPWORDS}
+
+
+def _is_semantically_similar(q1: str, q2: str) -> bool:
+    if _normalize_question(q1) == _normalize_question(q2):
+        return True
+    t1, t2 = _semantic_tokens(q1), _semantic_tokens(q2)
+    if not t1 or not t2:
+        return False
+    overlap = len(t1 & t2)
+    return overlap >= 3 and (overlap / len(t1 | t2)) >= 0.60
+
+
 def _clean_question(text: str | None) -> str | None:
     if not text:
         return None
@@ -243,6 +263,8 @@ class InterviewSession:
         self.precomputed: dict[int, tuple[Suggestion, list[CodeChunk], tuple[str, ...]]] = {}
 
         self.asked_normalized: set[str] = set()
+        self.asked_history: list[str] = []
+        self.tested_mechanisms: set[tuple[str, str]] = set()
         self.used_chunk_ids: set[str] = set()
         self.used_paths: set[str] = set()
         self.covered_areas: set[Area] = set()
@@ -250,6 +272,8 @@ class InterviewSession:
         self.covered_projects: set[str] = set()
         self.covered_requirements: set[str] = set()
         self.fallback_count: int = 0
+        self.fallback_reasons: list[str] = []
+        self.stopping_reason: str | None = None
 
         self.verified_notes: list[NoteItem] = []
         self.contradicted_notes: list[NoteItem] = []
@@ -354,9 +378,20 @@ class InterviewSession:
             return False
         return True
 
+    def _is_duplicate_question(self, candidate_q: str) -> bool:
+        norm = _normalize_question(candidate_q)
+        if norm in self.asked_normalized:
+            return True
+        return any(_is_semantically_similar(candidate_q, prev) for prev in self.asked_history)
+
     def _next_slot_index(self) -> int | None:
-        # 1. Follow up on the most recent turn only when genuinely needed and not capped.
-        if self.turns and self.pending_slot_index is not None:
+        citable_projects = {p.name for p in self.preparation.brief.projects if p.repo}
+        uncovered_projects = citable_projects - self.covered_projects
+        uncovered_areas = set(ALL_AREAS) - self.covered_areas
+        reserve = len(uncovered_projects) + len(uncovered_areas)
+
+        # 1. Follow up on the most recent turn only when genuinely needed AND budget reserves unexplored projects/areas.
+        if self.turns and self.pending_slot_index is not None and self.remaining_budget > reserve:
             last_turn = self.turns[-1]
             slot = self.slots[self.pending_slot_index] if 0 <= self.pending_slot_index < len(self.slots) else None
             if (
@@ -367,13 +402,13 @@ class InterviewSession:
                 and slot.follow_ups < 2
             ):
                 return self.pending_slot_index
-        # 2. Prioritize unasked slots in areas without sufficient evidence yet.
-        for idx, slot in enumerate(self.slots):
-            if slot.asked_count == 0 and slot.area not in self.sufficient_areas:
-                return idx
-        # 3. Prioritize unasked slots on unexplored projects.
+        # 2. Prioritize unasked slots on unexplored projects first if budget is tightening.
         for idx, slot in enumerate(self.slots):
             if slot.asked_count == 0 and slot.project and slot.project not in self.covered_projects:
+                return idx
+        # 3. Prioritize unasked slots in areas without sufficient evidence yet.
+        for idx, slot in enumerate(self.slots):
+            if slot.asked_count == 0 and slot.area not in self.sufficient_areas:
                 return idx
         # 4. Any remaining unasked slot (covering JD requirements / secondary topics).
         for idx, slot in enumerate(self.slots):
@@ -394,6 +429,7 @@ class InterviewSession:
             return self.pending_suggestion
 
         if self.remaining_budget <= 0:
+            self.stopping_reason = f"budget_exhausted_{self.budget}"
             suggestion = Suggestion(
                 question=None,
                 reason=f"The {self.budget}-question interview budget has been reached.",
@@ -402,9 +438,10 @@ class InterviewSession:
             return suggestion
 
         if self._should_stop_ai_only():
+            self.stopping_reason = "ai_only_sufficient_evidence"
             suggestion = Suggestion(
                 question=None,
-                reason="AI-only stopping criteria met across all four skill areas.",
+                reason="Sufficient evidence collected across all skill areas and projects.",
             )
             self.pending_suggestion = suggestion
             return suggestion
@@ -431,7 +468,7 @@ class InterviewSession:
         slot = self.slots[slot_idx]
         if slot_idx in self.precomputed and not (slot.asked_count > 0 and slot.follow_ups < 2):
             pre_sugg, pre_chunks, pre_points = self.precomputed.pop(slot_idx)
-            if _normalize_question(pre_sugg.question or "") not in self.asked_normalized:
+            if pre_sugg.question and not self._is_duplicate_question(pre_sugg.question):
                 self.pending_suggestion = pre_sugg
                 self.pending_slot_index = slot_idx
                 self.pending_chunks = pre_chunks
@@ -494,8 +531,9 @@ class InterviewSession:
                 generated = self.question_generator.generate(ctx)
                 if generated.used_fallback:
                     self.fallback_count += 1
+                    self.fallback_reasons.append(f"suggest_turn_{self.questions_asked + 1}:llm_fallback")
             q_text = _clean_question(generated.question)
-            if q_text and _normalize_question(q_text) not in self.asked_normalized:
+            if q_text and not self._is_duplicate_question(q_text):
                 suggestion = Suggestion(
                     question=q_text,
                     reason=_one_line(generated.reason),
@@ -511,7 +549,7 @@ class InterviewSession:
 
         # Try any unused precomputed question from the prepared bank before deterministic fallback.
         for pre_idx, (pre_sugg, pre_chunks, pre_points) in list(self.precomputed.items()):
-            if pre_sugg.question and _normalize_question(pre_sugg.question) not in self.asked_normalized:
+            if pre_sugg.question and not self._is_duplicate_question(pre_sugg.question):
                 self.precomputed.pop(pre_idx)
                 self.pending_suggestion = pre_sugg
                 self.pending_slot_index = pre_idx
@@ -521,8 +559,9 @@ class InterviewSession:
 
         fb = fallback_gen.generate(ctx)
         fb_text = _clean_question(fb.question) or _one_line(fb.question)
-        if _normalize_question(fb_text) not in self.asked_normalized:
+        if not self._is_duplicate_question(fb_text):
             self.fallback_count += 1
+            self.fallback_reasons.append(f"suggest_turn_{self.questions_asked + 1}:deterministic_slot")
             suggestion = Suggestion(
                 question=fb_text,
                 reason=_one_line(fb.reason),
@@ -536,14 +575,24 @@ class InterviewSession:
             self.pending_expected_points = ()
             return suggestion
 
-        # Final guaranteed non-redundant fallback while budget remains.
-        fallback_q = f"Turn {self.questions_asked + 1}: what concrete edge case or trade-off in {slot.project or 'this project'} matters most for {slot.area}?"
+        # Pick an unexplored file/mechanism across all citable chunks for a varied non-redundant question.
+        alt_chunks = self._citable_chunks(repo, f"{slot.project or ''} {slot.area}", limit=5, prefer_unused=True)
+        alt_chunk = next((c for c in alt_chunks if (slot.project or "", c.citation.path) not in self.tested_mechanisms), None)
+        if alt_chunk is not None:
+            alt_loc = f"{alt_chunk.citation.path}:{alt_chunk.citation.start_line}-{alt_chunk.citation.end_line}"
+            alt_q = f"In {slot.project or 'this project'}, how does {alt_loc} handle errors or edge cases?"
+            alt_ev = [alt_chunk.citation]
+        else:
+            alt_q = f"Which specific module or commit in {slot.project or 'this project'} best demonstrates your {slot.area} choices?"
+            alt_ev = list(evidence)
+        self.fallback_count += 1
+        self.fallback_reasons.append(f"suggest_turn_{self.questions_asked + 1}:varied_mechanism_fallback")
         suggestion = Suggestion(
-            question=fallback_q,
-            reason=f"Continue probing {slot.area} within remaining {self.remaining_budget}-question budget.",
+            question=alt_q,
+            reason=f"Probe an untested mechanism for {slot.area} within remaining {self.remaining_budget}-question budget.",
             area=slot.area,
             project=slot.project,
-            evidence=list(evidence),
+            evidence=alt_ev,
         )
         self.pending_suggestion = suggestion
         self.pending_slot_index = slot_idx
@@ -693,6 +742,7 @@ class InterviewSession:
         )
         self.turns.append(record)
         self.asked_normalized.add(_normalize_question(cleaned))
+        self.asked_history.append(cleaned)
         self.covered_areas.add(area)
         if project:
             self.covered_projects.add(project)
@@ -700,6 +750,7 @@ class InterviewSession:
         for chunk in chunks:
             self.used_chunk_ids.add(chunk.id)
             self.used_paths.add(chunk.citation.path)
+            self.tested_mechanisms.add((project or "", chunk.citation.path))
 
         # Update slot asked_count / follow_ups without prematurely marking evidence_sufficient.
         if was_suggested and self.pending_slot_index is not None and 0 <= self.pending_slot_index < len(self.slots):
@@ -734,13 +785,22 @@ class InterviewSession:
         if turn_record.manual_evidence_locked:
             chunks = list(turn_record.retrieved_chunks)
         else:
-            chunks = self._citable_chunks(
+            # Retrieve using turn_record.question (not candidate_answer) so wrong/off-topic answers
+            # cannot hijack retrieval, and always retain the chunks used to prepare the question.
+            retained = list(turn_record.retrieved_chunks)
+            extra = self._citable_chunks(
                 repo,
-                f"{turn_record.question} {candidate_answer}",
+                turn_record.question,
                 limit=3,
                 prefer_unused=False,
-                seed_chunks=turn_record.retrieved_chunks,
             )
+            seen_ids = {c.id for c in retained}
+            chunks = list(retained)
+            for c in extra:
+                if c.id not in seen_ids and len(chunks) < 3:
+                    chunks.append(c)
+                    seen_ids.add(c.id)
+            chunks = chunks[:3]
             turn_record.retrieved_chunks = chunks
 
         prepared_repo = self.preparation.repositories.get(repo) if repo else None
@@ -769,6 +829,7 @@ class InterviewSession:
         evaluation = self.answer_evaluator.evaluate(eval_ctx)
         if evaluation.used_fallback:
             self.fallback_count += 1
+            self.fallback_reasons.append(f"record_turn_{turn_record.turn}:{evaluation.fallback_reason or 'eval_fallback'}")
         turn_record.claims = evaluation.claims
         turn_record.used_fallback = evaluation.used_fallback
         turn_record.fallback_reason = evaluation.fallback_reason
@@ -803,9 +864,14 @@ class InterviewSession:
         )
         turn_record.feedback = feedback
 
-        # Store notes.
-        self.verified_notes.extend(evaluation.verified_notes)
-        self.contradicted_notes.extend(evaluation.contradicted_notes)
+        # Attach AnswerRef to every verified and contradicted note so notes() has both answer and code evidence.
+        answer_ref = AnswerRef(turn=turn_record.turn, quote=quote) if quote is not None else None
+        for note in evaluation.verified_notes:
+            ev = ([answer_ref] + list(note.evidence)) if answer_ref is not None else list(note.evidence)
+            self.verified_notes.append(NoteItem(text=note.text, evidence=ev))
+        for note in evaluation.contradicted_notes:
+            ev = ([answer_ref] + list(note.evidence)) if answer_ref is not None else list(note.evidence)
+            self.contradicted_notes.append(NoteItem(text=note.text, evidence=ev))
         self.unclear_notes.extend(evaluation.unclear_notes)
 
         self.awaiting_record = False
@@ -874,7 +940,7 @@ class InterviewSession:
         has_answer = any(ev.type == "answer" for ev in evidence)
         return has_repo and has_answer
 
-    def _derive_verdict(self, turns: list[TurnRecord]) -> tuple[str, list[InterviewEvidence]]:
+    def _derive_verdict(self, turns: list[TurnRecord], *, require_project_coverage: bool = False) -> tuple[str, list[InterviewEvidence]]:
         verified_turns, ownership_claims, contradicted_turns, evidence = self._turn_counts(turns)
         if not self._has_both_repo_and_answer(evidence):
             return "Inconclusive", []
@@ -882,7 +948,8 @@ class InterviewSession:
         # 1. A candidate cannot receive Not Author solely for getting technical questions wrong:
         #    require >= 2 contradicted turns, 0 verified turns, 0 verified ownership claims,
         #    AND at least 1 contradicted turn on an ownership-probed question.
-        # 2. Author requires >= 1 verified ownership claim, >= 2 verified turns, and 0 contradicted turns.
+        # 2. Author requires >= 1 verified ownership claim, >= 2 verified turns, 0 contradicted turns,
+        #    and meaningful coverage across citable projects when multiple projects exist.
         # 3. Any mixed, partial, or knowledge-only evidence remains Inconclusive.
         contradicted_ownership_turns = sum(
             1 for t in turns
@@ -891,6 +958,11 @@ class InterviewSession:
         if contradicted_turns >= 2 and verified_turns == 0 and ownership_claims == 0 and contradicted_ownership_turns >= 1:
             return "Not Author", evidence
         if ownership_claims >= 1 and verified_turns >= 2 and contradicted_turns == 0:
+            if require_project_coverage:
+                citable_projects = {p.name for p in self.preparation.brief.projects if p.repo}
+                assessed_projects = {t.project for t in turns if t.project in citable_projects}
+                if len(citable_projects) >= 2 and len(assessed_projects) < 2:
+                    return "Inconclusive", []
             return "Author", evidence
         return "Inconclusive", []
 
@@ -922,7 +994,7 @@ class InterviewSession:
             raise RuntimeError("Cannot call report() between asked() and record().")
         self.completed = True
 
-        verdict, overall_evidence = self._derive_verdict(self.turns)
+        verdict, overall_evidence = self._derive_verdict(self.turns, require_project_coverage=True)
 
         projects: list[ProjectVerdict] = []
         for p in self.preparation.brief.projects:
