@@ -1631,3 +1631,168 @@ def test_coherent_benchmark_json_answer_and_uncertainty():
 
     uncertain = _coherent_answer_for_question("How does WebSocket frame compression work?", "candidate_02", 3)
     assert "don't recall" in uncertain.casefold()
+
+
+def test_unsupported_contradictions_and_unrelated_answers_stay_unclear(tmp_path):
+    from interviewer.interview.contracts import EvaluationContext
+    from interviewer.interview.llm import ReferenceAnswerEvaluator, ReferenceEvaluationSchema
+
+    class StaticModel:
+        def __init__(self, reply: ReferenceEvaluationSchema):
+            self.reply = reply
+
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            return self.reply
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot")
+    chunks = copilot.session._citable_chunks("campus-eats", "PaymentService ApiServer MenuSearch Json", limit=3)
+
+    # 1. Bare authorship assertion marked contradicted -> unclear
+    bare_ev = ReferenceAnswerEvaluator(StaticModel(ReferenceEvaluationSchema(
+        candidate_quote="I wrote every line myself",
+        evidence_id="C1",
+        code_observation="Repository contains code.",
+        verdict="contradicted",
+        has_incorrect_or_contradicted_claim=False,
+        is_ownership_evidence=False,
+        level=0,
+        matched_point="Authorship",
+        follow_up="",
+        reason="No author listed.",
+    ))).evaluate(EvaluationContext(
+        turn=1, question="Who wrote Campus Eats?",
+        answer="I wrote every line myself and it sustains 500,000 requests per second.",
+        area="ownership", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
+    ))
+    assert len(bare_ev.contradicted_notes) == 0
+    assert bare_ev.claims[0]["status"] == "unclear"
+
+    # 2. Multi-file Json.java false multi-author contradiction -> unclear
+    multi_author_ev = ReferenceAnswerEvaluator(StaticModel(ReferenceEvaluationSchema(
+        candidate_quote="I implemented the payment handlers",
+        evidence_id="C1",
+        code_observation="Multiple files exist including Json.java.",
+        verdict="contradicted",
+        has_incorrect_or_contradicted_claim=False,
+        is_ownership_evidence=False,
+        level=0,
+        matched_point="Multiple authors",
+        follow_up="",
+        reason="Multiple repository files suggest multiple authors.",
+    ))).evaluate(EvaluationContext(
+        turn=2, question="What part of Campus Eats did you implement?",
+        answer="I implemented the payment handlers cleanly.",
+        area="ownership", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=chunks,
+    ))
+    assert len(multi_author_ev.contradicted_notes) == 0
+    assert multi_author_ev.claims[0]["status"] == "unclear"
+
+    # 3. Unrelated module explanation marked contradicted -> irrelevant (unclear)
+    unrel_chunks = copilot.session._citable_chunks("campus-eats", "ApiServer MenuSearch", limit=3)
+    unrel_ev = ReferenceAnswerEvaluator(StaticModel(ReferenceEvaluationSchema(
+        candidate_quote="MenuSearch filters items by vegOnly",
+        evidence_id="C1",
+        code_observation="ApiServer uses HttpServer.",
+        verdict="contradicted",
+        has_incorrect_or_contradicted_claim=False,
+        is_ownership_evidence=False,
+        level=0,
+        matched_point="Off-topic module",
+        follow_up="",
+        reason="Answer describes MenuSearch instead of ApiServer.",
+    ))).evaluate(EvaluationContext(
+        turn=3, question="How does ApiServer route HTTP requests?",
+        answer="MenuSearch filters items by vegOnly.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=unrel_chunks,
+    ))
+    assert len(unrel_ev.contradicted_notes) == 0
+    assert unrel_ev.claims[0]["status"] == "unclear"
+    assert unrel_ev.claims[0]["relevant_to_question"] is False
+
+
+def test_refund_segments_apiserver_window_and_currency_claim_retrieval(tmp_path):
+    from interviewer.interview.contracts import EvaluationContext
+    from interviewer.interview.llm import ReferenceAnswerEvaluator, ReferenceEvaluationSchema, _snippet_map
+
+    # 1. Refund answer segment ID ("A1") and stripped comment matching actual candidate text
+    class SegmentQuoteModel:
+        def __init__(self, quote_val: str):
+            self.quote_val = quote_val
+            self.seen_segments = None
+
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            body = json.loads(data.split("\n", 1)[1].rsplit("\n", 1)[0])
+            self.seen_segments = body.get("answer_segments")
+            return ReferenceEvaluationSchema(
+                candidate_quote=self.quote_val,
+                evidence_id="C1",
+                code_observation="PaymentService.refund resets paidPaise to 0 after wallet.topUp.",
+                verdict="correct",
+                has_incorrect_or_contradicted_claim=False,
+                is_ownership_evidence=True,
+                level=3,
+                matched_point="Refund idempotency guard",
+                follow_up="",
+                reason="Matches PaymentService.refund.",
+            )
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot")
+    refund_chunks = copilot.session._citable_chunks("campus-eats", "Why did you reset paidPaise to 0 inside PaymentService.refund?", limit=3)
+    seg_model = SegmentQuoteModel("A1")
+    ev = ReferenceAnswerEvaluator(seg_model).evaluate(EvaluationContext(
+        turn=1,
+        question="Why did you reset paidPaise to 0 inside PaymentService.refund?",
+        answer="I implemented PaymentService.refund to reset paidPaise to 0 after wallet.topUp so a cancelled order cannot be refunded twice.",
+        area="ownership", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=refund_chunks,
+    ))
+    assert seg_model.seen_segments and "A1" in seg_model.seen_segments
+    assert len(ev.verified_notes) == 1
+    assert ev.claims[0]["claim_kind"] == "ownership"
+
+    # Non-matching code comment ("// so that the same order cant be refunded again") still fails closed!
+    bad_comment_model = SegmentQuoteModel("// so that the same order cant be refunded again")
+    ev_bad = ReferenceAnswerEvaluator(bad_comment_model).evaluate(EvaluationContext(
+        turn=2,
+        question="Why did you reset paidPaise to 0 inside PaymentService.refund?",
+        answer="I implemented PaymentService.refund to reset paidPaise to 0 after wallet.topUp so a cancelled order cannot be refunded twice.",
+        area="ownership", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=refund_chunks,
+    ))
+    assert len(ev_bad.verified_notes) == 0
+    assert ev_bad.claims[0]["status"] == "unclear"
+
+    # 2. ApiServer retrieval prioritizes implementation chunk & shows createContext/route.handle in C1
+    api_chunks = copilot.session._citable_chunks("campus-eats", "How does ApiServer route HTTP requests in Campus Eats?", limit=3)
+    assert api_chunks[0].citation.path.endswith("/ApiServer.java")
+    assert api_chunks[0].citation.start_line > 1
+    snips, _ = _snippet_map(api_chunks, query="How does ApiServer route HTTP requests in Campus Eats?")
+    assert "createContext" in snips["C1"]["code"]
+    assert not snips["C2"]["code"].lstrip().startswith("import ")
+
+    # 3. Currency retrieval surfaces MenuItem.java (pricePaise) or PaymentService.java (totalPaise) in top 3
+    curr_chunks = copilot.session._citable_chunks("campus-eats", "What currency unit does Campus Eats use for prices and payments?", limit=3)
+    assert any("paise" in c.text.casefold() and not c.citation.path.startswith("test/") for c in curr_chunks)
+
+
+def test_deterministic_first_bank_retains_on_llm_failure_and_tracks_sources(tmp_path):
+    from interviewer.inference import InferenceError
+
+    class TimeoutQuestionModel:
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            raise InferenceError("Request timed out after 12.0s")
+
+    copilot = _start_copilot(
+        tmp_path,
+        CANDIDATE_02,
+        "copilot",
+        model=TimeoutQuestionModel(),
+        precompute_slots=6,
+    )
+    assert copilot.session.initial_precomputed_count == 6
+    assert len(copilot.session.precomputed) == 6
+    assert copilot.session.overview_sources == {"Campus Eats": "deterministic", "Splitkar": "deterministic"}
+    assert any("precompute" in reason or "slot_" in reason or "understanding_" in reason for reason in copilot.session.prep_llm_failures)
+    # Consuming from bank succeeds immediately while tracking prep_fallback accurately
+    s1 = copilot.suggest()
+    assert s1["question"]
+    assert copilot.session.questions_consumed_from_bank == 1
+    assert any("prep_fallback" in reason for reason in copilot.session.fallback_reasons)

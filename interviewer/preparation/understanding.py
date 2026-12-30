@@ -80,6 +80,7 @@ class ProjectUnderstanding:
     constraints: list[str]
     statements: list[Statement]
     used_llm: bool = False
+    failure_reason: str | None = None
 
 
 _UNDERSTANDING_SYSTEM_PROMPT = (
@@ -193,8 +194,10 @@ def summarize_project_understanding(
             timeout=timeout_seconds,
         )
         if not isinstance(parsed, ProjectUnderstandingSchema):
+            base.failure_reason = "invalid_understanding_schema"
             return base
-    except (InferenceError, Exception):
+    except (InferenceError, Exception) as exc:
+        base.failure_reason = str(exc) or type(exc).__name__
         return base
 
     statements: list[Statement] = []
@@ -215,6 +218,7 @@ def summarize_project_understanding(
     _collect(parsed.constraints, constraints)
 
     if not statements:
+        base.failure_reason = "empty_cited_understanding_statements"
         return base
 
     purpose = " ".join(parsed.purpose.split()).strip() or base.purpose

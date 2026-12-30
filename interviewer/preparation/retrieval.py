@@ -75,16 +75,19 @@ class BM25:
             stem_hit = stem in exact_terms
             if stem_hit:
                 scores[chunk_id] += 6.0
+            non_import_syms = [sym for sym in chunk.symbols if sym.kind != "import"]
+            import_count = len(chunk.symbols) - len(non_import_syms)
             sym_hit = any(
-                sym.kind != "import" and (
-                    sym.name.casefold() in exact_terms
-                    or sym.name.casefold() in query_toks
-                )
-                for sym in chunk.symbols
+                sym.name.casefold() in exact_terms
+                or sym.name.casefold() in query_toks
+                for sym in non_import_syms
             )
             if sym_hit:
                 scores[chunk_id] += 5.0
             if stem_hit and sym_hit:
                 scores[chunk_id] += 3.0
+            # Deprioritize chunks that are overwhelmingly import declarations vs implementation bodies.
+            if import_count >= 3 and import_count > 2 * len(non_import_syms):
+                scores[chunk_id] -= 4.0
         ranked = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], chunk_id))[:limit]
         return [(self.chunks[chunk_id], scores[chunk_id]) for chunk_id in ranked]

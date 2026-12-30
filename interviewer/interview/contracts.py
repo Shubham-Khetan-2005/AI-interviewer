@@ -123,6 +123,7 @@ class GeneratedQuestion:
     evidence: list[Evidence] = field(default_factory=list)
     expected_points: tuple[str, ...] = ()
     used_fallback: bool = False
+    fallback_reason: str | None = None
 
 
 @dataclass(frozen=True)

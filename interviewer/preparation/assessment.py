@@ -27,6 +27,21 @@ def _is_test(path: str) -> bool:
     return "test" in posix.name.casefold() or any(part in {"tests", "test"} for part in posix.parts[:-1])
 
 
+def _non_import_text(chunk: CodeChunk) -> str:
+    """Return chunk text excluding package and import declarations so imports alone cannot prove functionality."""
+    kept: list[str] = []
+    for line in chunk.text.splitlines():
+        stripped = line.strip()
+        if re.match(r"^(?:package\s+|import\s+|from\s+\S+\s+import\s+)", stripped):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _has_implementation_symbol(chunk: CodeChunk) -> bool:
+    return any(symbol.kind != "import" for symbol in chunk.symbols)
+
+
 def _imports(chunks, module):
     return next((chunk for chunk in chunks if any(
         symbol.kind == "import" and (symbol.name.casefold() == module or
@@ -170,7 +185,14 @@ def check_claims(quotes: list[str], chunks: list[CodeChunk], build: BuildSummary
                 (
                     c for c in chunks
                     if not _is_test(c.citation.path)
-                    and re.search(r"\b(?:price_?paise|amount_?paise|price_?cents|cents)\b", c.text, re.IGNORECASE)
+                    and _has_implementation_symbol(c)
+                    and re.search(
+                        r"(?:\b(?:int|long|Integer|Long|i32|i64|u32|u64|int64)\s+\w*(?:paise|cents)\w*\b"
+                        r"|\b\w*(?:paise|cents)\w*\s*:\s*int\b"
+                        r"|\b\w*(?:paise|cents)\w*\s*[/%]\s*100\b)",
+                        _non_import_text(c),
+                        re.IGNORECASE,
+                    )
                 ),
                 None,
             )
@@ -181,7 +203,11 @@ def check_claims(quotes: list[str], chunks: list[CodeChunk], build: BuildSummary
                 (
                     c for c in chunks
                     if not _is_test(c.citation.path)
-                    and re.search(r"\b(?:HttpServer|ThreadingHTTPServer|BaseHTTPRequestHandler|createServer|FastAPI|Flask)\b", c.text)
+                    and _has_implementation_symbol(c)
+                    and re.search(
+                        r"\b(?:HttpServer\.create|ThreadingHTTPServer|BaseHTTPRequestHandler|createServer|FastAPI\(|Flask\()\b",
+                        _non_import_text(c),
+                    )
                 ),
                 None,
             )
@@ -192,7 +218,8 @@ def check_claims(quotes: list[str], chunks: list[CodeChunk], build: BuildSummary
                 (
                     c for c in chunks
                     if not _is_test(c.citation.path)
-                    and re.search(r"(?:\.jsonl|append|open\([^)]*['\"]a['\"])", c.text, re.IGNORECASE)
+                    and _has_implementation_symbol(c)
+                    and re.search(r"(?:\.jsonl|open\([^)]*['\"]a['\"]|write\(|append\()", _non_import_text(c), re.IGNORECASE)
                 ),
                 None,
             )
@@ -203,7 +230,8 @@ def check_claims(quotes: list[str], chunks: list[CodeChunk], build: BuildSummary
                 (
                     c for c in chunks
                     if not _is_test(c.citation.path)
-                    and re.search(r"\b(?:sqlite3|CREATE\s+TABLE)\b", c.text, re.IGNORECASE)
+                    and _has_implementation_symbol(c)
+                    and re.search(r"\b(?:sqlite3\.connect|CREATE\s+TABLE)\b", _non_import_text(c), re.IGNORECASE)
                 ),
                 None,
             )

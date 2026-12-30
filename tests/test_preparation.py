@@ -332,6 +332,7 @@ def test_project_understanding_and_compound_claim_decomposition(tmp_path):
         b"import sqlite3\n"
         b"class BillingHandler(BaseHTTPRequestHandler):\n"
         b"    def create_order(self, price_paise: int):\n"
+        b"        conn = sqlite3.connect(':memory:')\n"
         b"        # append-only .jsonl audit log\n"
         b"        return price_paise\n"
     )
@@ -368,3 +369,25 @@ def test_project_understanding_and_compound_claim_decomposition(tmp_path):
     assert understanding.used_llm is True
     assert any("BillingHandler" in s.text for s in understanding.statements)
     assert not any("Redis" in s.text for s in understanding.statements)
+
+
+def test_claim_checks_do_not_infer_type_from_name_or_functionality_from_imports_alone():
+    from interviewer.preparation.assessment import check_claims
+
+    parser = SourceParser(allow_python_fallback=True)
+    # Variable named price_paise typed as float, and HttpServer only imported (not instantiated).
+    code = (
+        b"import com.sun.net.httpserver.HttpServer;\n"
+        b"class FakeService {\n"
+        b"    double pricePaise = 12.5;\n"
+        b"}\n"
+    )
+    parsed = parser.parse("fake", Source("FakeService.java", "java", code, True))
+    checks = check_claims(
+        ["- Built an HTTP REST API keeping prices as integer paise."],
+        parsed.chunks,
+        None,
+    )
+    claims_text = [c.claim for c in checks]
+    assert "The repository stores monetary values in integer minor units." not in claims_text
+    assert "The repository implements an HTTP server or endpoint handler." not in claims_text

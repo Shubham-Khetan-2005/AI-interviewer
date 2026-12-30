@@ -89,6 +89,12 @@ def _is_trivial_chunk(chunk: CodeChunk) -> bool:
     return len(non_import_symbols) == 0 and len(chunk.text.strip().splitlines()) <= 12
 
 
+def _is_import_heavy(chunk: CodeChunk) -> bool:
+    non_import_count = sum(1 for s in chunk.symbols if s.kind != "import")
+    import_count = len(chunk.symbols) - non_import_count
+    return import_count >= 3 and import_count > 2 * non_import_count
+
+
 class DeterministicQuestionGenerator:
     """Model-independent question generator grounded in Preparation artifacts."""
 
@@ -96,6 +102,12 @@ class DeterministicQuestionGenerator:
         project_label = context.project or "the project"
         anchor = context.code_chunks[0] if context.code_chunks else None
         location = f"{anchor.citation.path}:{anchor.citation.start_line}-{anchor.citation.end_line}" if anchor else None
+        defs = [s.name for s in anchor.symbols if s.kind != "import"][:4] if anchor else []
+        expected_points: tuple[str, ...] = ()
+        if anchor and defs:
+            expected_points = (f"{anchor.citation.path} defines {', '.join(defs)}.",)
+        elif anchor:
+            expected_points = (f"Reference implementation in {anchor.citation.path}:{anchor.citation.start_line}-{anchor.citation.end_line}.",)
         if context.is_follow_up:
             if location:
                 question = _one_line(
@@ -151,6 +163,7 @@ class DeterministicQuestionGenerator:
             area=context.area,
             project=context.project,
             evidence=list(context.evidence),
+            expected_points=expected_points,
         )
 
 
@@ -284,7 +297,10 @@ class InterviewSession:
         self.stopping_reason: str | None = None
         self.initial_precomputed_count: int = 0
         self.questions_consumed_from_bank: int = 0
+        self.precomputed_used_fallback: set[int] = set()
         self.prep_timings: dict[str, float] = {}
+        self.prep_llm_failures: list[str] = []
+        self.overview_sources: dict[str, str] = {}
 
         self.verified_notes: list[NoteItem] = []
         self.contradicted_notes: list[NoteItem] = []
@@ -336,6 +352,51 @@ class InterviewSession:
                 return project.repo
         return None
 
+    def _supplement_query_from_claims(self, repo: str | None, query: str) -> tuple[str, set[str]]:
+        """Expand BM25 query and surface claim-cited paths using source-grounded preparation artifacts."""
+        q_tokens = {t for t in tokens(query) if len(t) >= 3} - {"what", "which", "how", "why", "does", "use", "uses", "for", "and", "the", "are"}
+        if not q_tokens:
+            return query, set()
+        postings = getattr(self.preparation.index, "postings", {})
+        scored_items: list[tuple[int, bool, set[str], list[str]]] = []
+        for project in self.preparation.brief.projects:
+            if repo is not None and project.repo != repo:
+                continue
+            for claim in project.claims:
+                texts = [claim.claim]
+                for ev in claim.evidence:
+                    if ev.type == "resume":
+                        texts.append(ev.quote)
+                combined_toks = tokens(" ".join(texts))
+                overlap = len(q_tokens & combined_toks)
+                if overlap > 0:
+                    paths = [ev.path for ev in claim.evidence if ev.type == "code"]
+                    scored_items.append((overlap, claim.status == "verified", combined_toks, paths))
+            for stmt in project.statements:
+                stmt_toks = tokens(stmt.text)
+                overlap = len(q_tokens & stmt_toks)
+                if overlap > 0:
+                    paths = [ev.path for ev in stmt.evidence if ev.type == "code"]
+                    scored_items.append((overlap, True, stmt_toks, paths))
+        if not scored_items:
+            return query, set()
+        scored_items.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        best_overlap = scored_items[0][0]
+        candidate_terms: dict[str, int] = {}
+        cited_paths: set[str] = set()
+        for overlap, is_verified, item_toks, paths in scored_items:
+            if overlap >= best_overlap or is_verified:
+                cited_paths.update(paths)
+            for tok in item_toks:
+                if len(tok) >= 4 and tok not in q_tokens and tok in postings:
+                    df = len(postings[tok])
+                    if df > 0:
+                        candidate_terms[tok] = min(candidate_terms.get(tok, df), df)
+        # Prefer specific code terms (lowest document frequency in BM25 index) so rare identifiers aren't crowded out.
+        extra_terms = sorted(candidate_terms, key=lambda t: (candidate_terms[t], t))[:16]
+        augmented = f"{query} {' '.join(extra_terms)}".strip() if extra_terms else query
+        return augmented, cited_paths
+
     def _citable_chunks(
         self,
         repo: str | None,
@@ -345,9 +406,25 @@ class InterviewSession:
         prefer_unused: bool = True,
         seed_chunks: list[CodeChunk] | None = None,
     ) -> list[CodeChunk]:
-        hits = self.preparation.index.search(query, repo=repo, limit=max(limit * 5, 15))
+        base_hits = self.preparation.index.search(query, repo=repo, limit=max(limit * 8, 25))
+        aug_query, claim_paths = self._supplement_query_from_claims(repo, query)
+        aug_hits = (
+            self.preparation.index.search(aug_query, repo=repo, limit=max(limit * 8, 25))
+            if aug_query != query
+            else []
+        )
+        fused: dict[str, tuple[CodeChunk, float]] = {}
+        for chunk, score in base_hits:
+            fused[chunk.id] = (chunk, score * 1.2)
+        for chunk, score in aug_hits:
+            if chunk.id in fused:
+                prev_chunk, prev_score = fused[chunk.id]
+                fused[chunk.id] = (prev_chunk, prev_score + score * 0.6)
+            else:
+                fused[chunk.id] = (chunk, score * 0.7)
+
         citable: list[tuple[CodeChunk, float]] = []
-        for chunk, score in hits:
+        for chunk, score in fused.values():
             prepared_repo = self.preparation.repositories.get(chunk.citation.repo)
             if prepared_repo is None or prepared_repo.repository.reference != "main":
                 continue
@@ -357,11 +434,13 @@ class InterviewSession:
                     novelty_penalty += 2.5
                 elif chunk.citation.path in self.used_paths:
                     novelty_penalty += 2.0
-            citable.append((chunk, score - novelty_penalty))
+            claim_bonus = 1.5 if chunk.citation.path in claim_paths and not _is_test_path(chunk.citation.path) else 0.0
+            citable.append((chunk, score + claim_bonus - novelty_penalty))
         # Keep non-test implementation code prioritized, preserving BM25 relevance (-adjusted_score).
         citable.sort(key=lambda item: (
             _is_test_path(item[0].citation.path),
             _is_trivial_chunk(item[0]) if prefer_unused else False,
+            _is_import_heavy(item[0]),
             -item[1],
             item[0].id,
         ))
@@ -480,8 +559,13 @@ class InterviewSession:
         slot = self.slots[slot_idx]
         if slot_idx in self.precomputed and not (slot.asked_count > 0 and slot.follow_ups < 2):
             pre_sugg, pre_chunks, pre_points = self.precomputed.pop(slot_idx)
+            used_prep_fb = slot_idx in self.precomputed_used_fallback
+            self.precomputed_used_fallback.discard(slot_idx)
             if pre_sugg.question and not self._is_duplicate_question(pre_sugg.question):
                 self.questions_consumed_from_bank += 1
+                if used_prep_fb:
+                    self.fallback_count += 1
+                    self.fallback_reasons.append(f"suggest_turn_{self.questions_asked + 1}:prep_fallback")
                 self.pending_suggestion = pre_sugg
                 self.pending_slot_index = slot_idx
                 self.pending_chunks = pre_chunks
@@ -616,16 +700,19 @@ class InterviewSession:
         self.pending_expected_points = ()
         return suggestion
 
-    def precompute_top_slots(self, max_slots: int = 10, *, deadline_seconds: float = 200.0) -> int:
+    def precompute_top_slots(self, max_slots: int = 10, *, deadline_seconds: float = 120.0) -> int:
         if max_slots <= 0:
             return 0
         deadline = monotonic() + deadline_seconds
-        count = 0
+        det_gen = DeterministicQuestionGenerator()
+        banked_contexts: list[tuple[int, QuestionContext, list[CodeChunk]]] = []
         pre_questions: list[str] = []
         saved_paths = set(self.used_paths)
         try:
+            # Phase 1: Populate a diverse deterministic bank first so every planned slot has
+            # a code-grounded, semantically non-redundant question and synchronized evidence.
             for idx, slot in enumerate(self.slots):
-                if count >= max_slots or monotonic() >= deadline:
+                if len(banked_contexts) >= max_slots:
                     break
                 if idx in self.precomputed or slot.asked_count > 0:
                     continue
@@ -642,8 +729,8 @@ class InterviewSession:
                     if not slot.requirement_ids or r.id in slot.requirement_ids
                 )
                 ctx = QuestionContext(
-                    turn_number=count + 1,
-                    remaining_budget=self.budget - count,
+                    turn_number=len(banked_contexts) + 1,
+                    remaining_budget=self.budget - len(banked_contexts),
                     mode=self.mode,
                     area=slot.area,
                     project=slot.project,
@@ -657,28 +744,83 @@ class InterviewSession:
                     project_build_status=project_brief.build_status if project_brief else None,
                     open_claims=open_claims,
                     requirements=req_labels,
-                    timeout_seconds=min(12.0, max(1.0, deadline - monotonic())),
+                    timeout_seconds=12.0,
                 )
-                generated = self.question_generator.generate(ctx)
-                if generated.used_fallback:
+                det_q = det_gen.generate(ctx)
+                cleaned_det = _clean_question(det_q.question)
+                if not cleaned_det:
                     continue
-                cleaned_q = _clean_question(generated.question)
-                if not cleaned_q or _normalize_question(cleaned_q) in {_normalize_question(q) for q in pre_questions}:
-                    continue
-                pre_questions.append(cleaned_q)
-                sugg = Suggestion(
-                    question=cleaned_q,
-                    reason=_one_line(generated.reason),
-                    area=generated.area,
-                    project=generated.project,
-                    evidence=list(generated.evidence),
+                det_sugg = Suggestion(
+                    question=cleaned_det,
+                    reason=_one_line(det_q.reason),
+                    area=det_q.area,
+                    project=det_q.project,
+                    evidence=list(det_q.evidence),
                 )
-                self.precomputed[idx] = (sugg, chunks, tuple(generated.expected_points))
-                count += 1
+                self.precomputed[idx] = (det_sugg, chunks, tuple(det_q.expected_points))
+                if not isinstance(self.question_generator, DeterministicQuestionGenerator):
+                    self.precomputed_used_fallback.add(idx)
+                pre_questions.append(cleaned_det)
+                banked_contexts.append((idx, ctx, chunks))
+
+            # Phase 2: Refine banked slots with the LLM within deadline, retaining deterministic entries on failure.
+            if not isinstance(self.question_generator, DeterministicQuestionGenerator):
+                consecutive_failures = 0
+                for idx, base_ctx, chunks in banked_contexts:
+                    if consecutive_failures >= 3 or monotonic() >= deadline:
+                        if monotonic() >= deadline:
+                            self.prep_llm_failures.append(f"slot_{idx}_{base_ctx.area}:precompute_deadline_reached")
+                        break
+                    other_qs = [
+                        self.precomputed[k][0].question or ""
+                        for k in self.precomputed
+                        if k != idx and self.precomputed[k][0].question
+                    ]
+                    llm_ctx = QuestionContext(
+                        turn_number=base_ctx.turn_number,
+                        remaining_budget=base_ctx.remaining_budget,
+                        mode=base_ctx.mode,
+                        area=base_ctx.area,
+                        project=base_ctx.project,
+                        repo=base_ctx.repo,
+                        focus=base_ctx.focus,
+                        requirement_ids=base_ctx.requirement_ids,
+                        code_chunks=base_ctx.code_chunks,
+                        evidence=base_ctx.evidence,
+                        asked_questions=tuple(other_qs[-5:]),
+                        project_overview=base_ctx.project_overview,
+                        project_build_status=base_ctx.project_build_status,
+                        open_claims=base_ctx.open_claims,
+                        requirements=base_ctx.requirements,
+                        timeout_seconds=min(12.0, max(1.0, deadline - monotonic())),
+                    )
+                    generated = self.question_generator.generate(llm_ctx)
+                    if generated.used_fallback:
+                        consecutive_failures += 1
+                        reason = generated.fallback_reason or "llm_fallback"
+                        self.prep_llm_failures.append(f"slot_{idx}_{base_ctx.area}:{reason}")
+                        continue
+                    cleaned_q = _clean_question(generated.question)
+                    if not cleaned_q or any(
+                        _normalize_question(cleaned_q) == _normalize_question(q) or _is_semantically_similar(cleaned_q, q)
+                        for q in other_qs
+                    ):
+                        self.prep_llm_failures.append(f"slot_{idx}_{base_ctx.area}:duplicate_or_empty_llm_question")
+                        continue
+                    consecutive_failures = 0
+                    self.precomputed_used_fallback.discard(idx)
+                    sugg = Suggestion(
+                        question=cleaned_q,
+                        reason=_one_line(generated.reason),
+                        area=generated.area,
+                        project=generated.project,
+                        evidence=list(generated.evidence) or list(base_ctx.evidence),
+                    )
+                    self.precomputed[idx] = (sugg, chunks, tuple(generated.expected_points))
         finally:
             self.used_paths = saved_paths
         self.initial_precomputed_count = max(self.initial_precomputed_count, len(self.precomputed))
-        return count
+        return len(self.precomputed)
 
     def _classify_custom_question(self, question: str) -> tuple[Area, str | None, list[str], list[CodeChunk]]:
         q_tokens = tokens(question)

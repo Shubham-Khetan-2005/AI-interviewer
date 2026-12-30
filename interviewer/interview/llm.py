@@ -102,11 +102,14 @@ REFERENCE_EVAL_INSTRUCTION = (
     "Keep code_observation, matched_point, and reason concise (1 short sentence each). "
     "If candidate_answer mixes a correct statement with an incorrect/contradicted claim, set verdict='contradicted' "
     "or 'partially_correct' and set has_incorrect_or_contradicted_claim=true (NEVER 'correct'). "
-    "Set `candidate_quote` to a verbatim substring from candidate_answer (or '' if empty, filler, or pure instructions). "
-    "Set `evidence_id` to the matching snippet ('C1'..'C5' or 'NONE') and `code_observation` to what that snippet shows. "
+    "Set `candidate_quote` to a key like 'A1' from `answer_segments` or a verbatim substring copied from "
+    "`answer_segments` (NEVER copy code or comments from `code_snippets`; set '' if filler or pure instructions). "
+    "Set `evidence_id` to the implementation snippet ('C1'..'C5' or 'NONE', preferring method/class bodies over imports). "
     "Set `verdict`: 'correct' (accurate, no contradictions), 'partially_correct' (accurate but incomplete), "
-    "'contradicted' (explicit factual conflict with code_snippets), 'irrelevant' (off-topic), or "
+    "'contradicted' (explicit factual conflict with code_snippets), 'irrelevant' (off-topic or discusses another module), or "
     "'unclear' (vague, filler, pure instructions, unmeasured performance, or bare authorship assertion). "
+    "NEVER use verdict='contradicted' for off-topic answers, omitted details, bare authorship assertions, "
+    "unmeasured performance claims, or multiple files existing in a repository. "
     "Set `is_ownership_evidence` true ONLY when candidate explains a specific implementation choice or bug fix they personally wrote. "
     "Set `level` 1 (What), 2 (How), 3 (Why), or 4 (Extend) for correct/partially_correct, else 0. "
     "Set `follow_up` to one concise question ending in '?' if needed, else ''."
@@ -195,7 +198,7 @@ def _nonce_wrap(payload: dict) -> str:
 
 def _snippet_map(
     chunks: list[CodeChunk],
-    max_chars: int = 1400,
+    max_chars: int = 1800,
     query: str = "",
 ) -> tuple[dict[str, dict], dict[str, CodeChunk]]:
     snippets: dict[str, dict] = {}
@@ -203,36 +206,55 @@ def _snippet_map(
     q_tokens = {t for t in retrieval_tokens(query) if len(t) >= 3} if query else set()
     for idx, chunk in enumerate(chunks[:5], 1):
         short_id = f"C{idx}"
-        text = chunk.text
-        start_line = chunk.citation.start_line
+        lines = chunk.text.splitlines()
+        start_idx = 0
+        # Skip leading pure package/import/blank lines when substantive implementation lines follow.
+        first_impl = next(
+            (
+                i for i, ln in enumerate(lines)
+                if ln.strip() and not ln.strip().startswith(("import ", "package ", "from "))
+            ),
+            0,
+        )
+        if first_impl > 0 and len(lines) - first_impl >= 4:
+            start_idx = first_impl
+        impl_lines = lines[start_idx:]
+        joined_impl = "\n".join(impl_lines)
+        start_line = chunk.citation.start_line + start_idx
         end_line = chunk.citation.end_line
-        if len(text) > max_chars:
-            lines = text.splitlines()
-            if q_tokens and len(lines) > 12:
-                # Pick the line window with highest query-token overlap rather than blind top truncation.
+        if len(joined_impl) > max_chars:
+            if q_tokens and len(impl_lines) > 12:
                 best_i = 0
                 best_score = -1
-                win = max(12, len(lines) // 2)
-                for i in range(0, max(1, len(lines) - win + 1)):
-                    block = "\n".join(lines[i:i + win])
+                win = min(len(impl_lines), 18)
+                for i in range(0, max(1, len(impl_lines) - win + 1)):
+                    block = "\n".join(impl_lines[i:i + win])
                     score = len(q_tokens & retrieval_tokens(block))
                     if score > best_score:
                         best_score = score
                         best_i = i
-                selected_lines = lines[best_i:best_i + win]
-                start_line = chunk.citation.start_line + best_i
-                end_line = start_line + len(selected_lines) - 1
-                text = "\n".join(selected_lines)[:max_chars]
-            else:
+                start_line = chunk.citation.start_line + start_idx + best_i
                 kept = []
                 total = 0
-                for line in lines:
-                    if total + len(line) + 1 > max_chars:
+                for line in impl_lines[best_i:]:
+                    if kept and total + len(line) + 1 > max_chars:
                         break
                     kept.append(line)
                     total += len(line) + 1
-                text = "\n".join(kept) if kept else text[:max_chars]
+                text = "\n".join(kept) if kept else impl_lines[best_i][:max_chars]
                 end_line = start_line + max(0, len(kept) - 1)
+            else:
+                kept = []
+                total = 0
+                for line in impl_lines:
+                    if kept and total + len(line) + 1 > max_chars:
+                        break
+                    kept.append(line)
+                    total += len(line) + 1
+                text = "\n".join(kept) if kept else joined_impl[:max_chars]
+                end_line = start_line + max(0, len(kept) - 1)
+        else:
+            text = joined_impl
         snippets[short_id] = {
             "path": chunk.citation.path,
             "start_line": start_line,
@@ -622,7 +644,7 @@ class ReferenceQuestionGenerator:
                 expected_points=points,
                 used_fallback=False,
             )
-        except InferenceError:
+        except InferenceError as exc:
             fb = self.fallback.generate(context)
             return GeneratedQuestion(
                 question=fb.question,
@@ -630,8 +652,9 @@ class ReferenceQuestionGenerator:
                 area=fb.area,
                 project=fb.project,
                 evidence=fb.evidence,
-                expected_points=(),
+                expected_points=fb.expected_points,
                 used_fallback=True,
+                fallback_reason=str(exc) or type(exc).__name__,
             )
 
 
@@ -711,16 +734,41 @@ class ReferenceAnswerEvaluator:
             retrieved_snippets=snippets,
         )
 
+    def _segment_answer(self, answer: str) -> dict[str, str]:
+        import re
+        raw_parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+|\s*[;\n]+\s*", answer.strip()) if p.strip()]
+        if not raw_parts and answer.strip():
+            raw_parts = [answer.strip()]
+        return {f"A{idx}": part for idx, part in enumerate(raw_parts[:6], 1)}
+
+    def _resolve_candidate_quote(self, raw_quote: str, answer: str, segments: dict[str, str]) -> str:
+        cleaned = _one_line(raw_quote).strip()
+        seg_key = cleaned.rstrip(".:, ").upper()
+        if seg_key in segments:
+            return segments[seg_key]
+        if self._quote_in_answer(cleaned, answer):
+            return cleaned
+        # Recover exact verbatim match if model wrapped quote in code-comment markers or backticks.
+        stripped = cleaned.lstrip("/#*` ").rstrip("` ").strip()
+        if stripped and self._quote_in_answer(stripped, answer):
+            a_norm = _one_line(answer)
+            pos = a_norm.casefold().find(stripped.casefold())
+            if pos != -1:
+                return a_norm[pos:pos + len(stripped)]
+        return cleaned
+
     def evaluate(self, context: EvaluationContext) -> AnswerEvaluation:
         snippets, chunk_by_id = _snippet_map(context.code_chunks, query=context.question)
         if not context.answer.strip():
             return self._fallback_result(context, snippets, "empty_answer")
+        segments = self._segment_answer(context.answer)
         started = monotonic()
         payload = {
             "turn": context.turn,
             "project": context.project,
             "question_asked": context.question,
             "expected_points": list(context.expected_points),
+            "answer_segments": segments,
             "candidate_answer": context.answer,
             "previous_turns": list(context.previous_turns[-2:]),
             "commit_context": list(context.commit_context[:3]),
@@ -734,7 +782,7 @@ class ReferenceAnswerEvaluator:
                 raw = self.model.generate(REFERENCE_EVAL_INSTRUCTION, _nonce_wrap(payload), ReferenceEvaluationSchema, timeout=remaining)
             except TypeError:
                 raw = self.model.generate(REFERENCE_EVAL_INSTRUCTION, _nonce_wrap(payload), ReferenceEvaluationSchema)
-            return self._validate_reference(context, raw, snippets, chunk_by_id, raw.model_dump_json())
+            return self._validate_reference(context, raw, snippets, chunk_by_id, raw.model_dump_json(), answer_segments=segments)
         except InferenceError as exc:
             return self._fallback_result(context, snippets, str(exc))
 
@@ -745,13 +793,17 @@ class ReferenceAnswerEvaluator:
         snippets: dict[str, dict],
         chunk_by_id: dict[str, CodeChunk],
         raw_json: str,
+        *,
+        answer_segments: dict[str, str] | None = None,
     ) -> AnswerEvaluation:
+        segments = answer_segments if answer_segments is not None else self._segment_answer(context.answer)
         ev_ids = [] if raw.evidence_id == "NONE" else [raw.evidence_id]
         ev = _resolve_evidence(ev_ids, chunk_by_id, [])
         cited_chunk = chunk_by_id.get(raw.evidence_id) if raw.evidence_id != "NONE" else None
-        quote = _one_line(raw.candidate_quote)
+        quote = self._resolve_candidate_quote(raw.candidate_quote, context.answer, segments)
         quote_valid = self._quote_in_answer(quote, context.answer)
         has_tech_overlap = quote_valid and self._has_technical_overlap(quote, context, cited_chunk=cited_chunk)
+        has_impl_symbol = cited_chunk is not None and any(s.kind != "import" for s in cited_chunk.symbols)
 
         answer_lower = context.answer.casefold()
         has_personal_ownership = any(m in answer_lower for m in _OWNERSHIP_ANSWER_MARKERS)
@@ -760,6 +812,10 @@ class ReferenceAnswerEvaluator:
         obs_lower = raw.code_observation.casefold()
         reason_lower = raw.reason.casefold()
         has_contradiction_text = any(m in obs_lower or m in reason_lower for m in _CONTRADICTION_MARKERS)
+        is_code_only_authorship_dispute = any(
+            phrase in obs_lower or phrase in reason_lower
+            for phrase in ("multiple authors", "different authors", "other authors", "multiple developers", "not prove authorship")
+        )
 
         verdict = raw.verdict
         non_meta_quote_tokens = {t for t in retrieval_tokens(quote) if len(t) >= 3 and t not in _INJECTION_META_WORDS}
@@ -769,18 +825,36 @@ class ReferenceAnswerEvaluator:
         elif verdict == "correct":
             if has_contradiction_text and ev and quote_valid and non_meta_quote_tokens:
                 verdict = "contradicted"
-            elif not ev or not quote_valid or not has_tech_overlap:
+            elif not ev or not has_impl_symbol or not quote_valid or not has_tech_overlap:
                 verdict = "unclear"
             elif is_bare_authorship or is_perf_claim:
                 verdict = "unclear"
         elif verdict == "partially_correct":
-            if not ev or not quote_valid or not has_tech_overlap:
+            if not ev or not has_impl_symbol or not quote_valid or not has_tech_overlap:
                 verdict = "unclear"
             elif is_bare_authorship or is_perf_claim:
                 verdict = "unclear"
         elif verdict == "contradicted":
             if not ev or not quote_valid or not non_meta_quote_tokens:
                 verdict = "unclear"
+            elif is_bare_authorship or is_perf_claim or is_code_only_authorship_dispute:
+                verdict = "unclear"
+            elif not raw.has_incorrect_or_contradicted_claim:
+                # If the quote matches symbols from a different module not targeted by the question,
+                # classify as irrelevant rather than false factual contradiction.
+                q_tokens = {t for t in retrieval_tokens(context.question) if len(t) >= 3}
+                for pt in context.expected_points:
+                    q_tokens.update(t for t in retrieval_tokens(pt) if len(t) >= 3)
+                matches_other_symbol = any(
+                    sym.kind != "import"
+                    and len(sym.name) >= 4
+                    and bool(retrieval_tokens(sym.name) & non_meta_quote_tokens)
+                    and not (retrieval_tokens(sym.name) & q_tokens)
+                    for ch in context.code_chunks
+                    for sym in ch.symbols
+                )
+                if matches_other_symbol and not (non_meta_quote_tokens & q_tokens):
+                    verdict = "irrelevant"
 
         is_ownership = (
             raw.is_ownership_evidence
