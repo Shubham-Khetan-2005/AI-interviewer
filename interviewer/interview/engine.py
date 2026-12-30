@@ -1,9 +1,11 @@
 """Deterministic Phase 2 interview state machine and orchestration."""
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 import re
 from time import monotonic
 
+from ..preparation.assessment import ALIASES, GENERIC
 from ..preparation.contracts import Area, Evidence, Mode, TextRef, Topic
 from ..preparation.engine import Preparation, QUESTION_BUDGET
 from ..preparation.retrieval import tokens
@@ -301,6 +303,7 @@ class InterviewSession:
         self.prep_timings: dict[str, float] = {}
         self.prep_llm_failures: list[str] = []
         self.overview_sources: dict[str, str] = {}
+        self.prep_diagnostics: dict = {}
 
         self.verified_notes: list[NoteItem] = []
         self.contradicted_notes: list[NoteItem] = []
@@ -431,9 +434,9 @@ class InterviewSession:
             novelty_penalty = 0.0
             if prefer_unused:
                 if chunk.id in self.used_chunk_ids:
-                    novelty_penalty += 2.5
+                    novelty_penalty += 8.0
                 elif chunk.citation.path in self.used_paths:
-                    novelty_penalty += 2.0
+                    novelty_penalty += 6.0
             claim_bonus = 1.5 if chunk.citation.path in claim_paths and not _is_test_path(chunk.citation.path) else 0.0
             citable.append((chunk, score + claim_bonus - novelty_penalty))
         # Keep non-test implementation code prioritized, preserving BM25 relevance (-adjusted_score).
@@ -476,27 +479,41 @@ class InterviewSession:
         return any(_is_semantically_similar(candidate_q, prev) for prev in self.asked_history)
 
     def _next_slot_index(self) -> int | None:
-        citable_projects = {p.name for p in self.preparation.brief.projects if p.repo}
-        uncovered_projects = citable_projects - self.covered_projects
+        citable_projects = sorted({p.name for p in self.preparation.brief.projects if p.repo})
+        project_counts = Counter(t.project for t in self.turns if t.project in citable_projects)
+        target_per_project = min(3, max(1, self.budget // len(citable_projects))) if len(citable_projects) >= 2 else 0
+        proj_reserve = sum(max(0, target_per_project - project_counts.get(p, 0)) for p in citable_projects)
+        uncovered_projects = set(citable_projects) - self.covered_projects
         uncovered_areas = set(ALL_AREAS) - self.covered_areas
-        reserve = len(uncovered_projects) + len(uncovered_areas)
+        reserve = max(len(uncovered_projects) + len(uncovered_areas), proj_reserve)
 
-        # 1. Follow up on the most recent turn only when genuinely needed AND budget reserves unexplored projects/areas.
+        # 1. Follow up on the most recent turn only when genuinely needed AND budget reserves balanced project/area coverage.
         if self.turns and self.pending_slot_index is not None and self.remaining_budget > reserve:
             last_turn = self.turns[-1]
             slot = self.slots[self.pending_slot_index] if 0 <= self.pending_slot_index < len(self.slots) else None
+            min_proj = min((project_counts.get(p, 0) for p in citable_projects), default=0)
+            slot_proj_count = project_counts.get(slot.project or "", 0) if slot else 0
             if (
                 slot is not None
                 and not slot.exhausted
                 and slot.needs_follow_up
                 and (last_turn.feedback is not None and last_turn.feedback.follow_up is not None)
                 and slot.follow_ups < 2
+                and (len(citable_projects) < 2 or slot_proj_count <= min_proj + 1)
             ):
                 return self.pending_slot_index
-        # 2. Prioritize unasked slots on unexplored projects first if budget is tightening.
-        for idx, slot in enumerate(self.slots):
-            if slot.asked_count == 0 and slot.project and slot.project not in self.covered_projects:
-                return idx
+        # 2. Prioritize unasked slots on under-covered citable projects (lowest asked count first).
+        if citable_projects:
+            unasked_proj_slots = [
+                (project_counts.get(slot.project or "", 0), slot.area in self.sufficient_areas, idx)
+                for idx, slot in enumerate(self.slots)
+                if slot.asked_count == 0
+                and slot.project in citable_projects
+                and project_counts.get(slot.project, 0) < max(target_per_project, 1)
+            ]
+            if unasked_proj_slots:
+                unasked_proj_slots.sort()
+                return unasked_proj_slots[0][2]
         # 3. Prioritize unasked slots in areas without sufficient evidence yet.
         for idx, slot in enumerate(self.slots):
             if slot.asked_count == 0 and slot.area not in self.sufficient_areas:
@@ -506,9 +523,14 @@ class InterviewSession:
             if slot.asked_count == 0:
                 return idx
         # 5. Revisit slots that lack sufficient evidence and have not hit the follow-up cap.
-        for idx, slot in enumerate(self.slots):
-            if not slot.evidence_sufficient and not slot.exhausted and slot.follow_ups < 2:
-                return idx
+        revisit_candidates = [
+            (project_counts.get(slot.project or "", 0), slot.follow_ups, idx)
+            for idx, slot in enumerate(self.slots)
+            if not slot.evidence_sufficient and not slot.exhausted and slot.follow_ups < 2
+        ]
+        if revisit_candidates:
+            revisit_candidates.sort()
+            return revisit_candidates[0][2]
         return None
 
     def suggest(self) -> Suggestion:
@@ -546,13 +568,16 @@ class InterviewSession:
                 )
                 self.pending_suggestion = suggestion
                 return suggestion
-            # Synthesize a targeted slot on an area/project still lacking sufficient evidence.
-            uncovered_area = next((a for a in ALL_AREAS if a not in self.sufficient_areas), "design_reasoning")
-            unexplored_proj = next(
-                (p.name for p in self.preparation.brief.projects if p.repo and p.name not in self.covered_projects),
-                self.preparation.brief.projects[0].name if self.preparation.brief.projects else None,
+            # Synthesize a targeted slot on the least-covered citable project and an area needing evidence.
+            uncovered_area = next((a for a in ALL_AREAS if a not in self.sufficient_areas), ALL_AREAS[self.questions_asked % len(ALL_AREAS)])
+            citable_projects = [p.name for p in self.preparation.brief.projects if p.repo]
+            proj_counts = Counter(t.project for t in self.turns if t.project)
+            unexplored_proj = (
+                min(citable_projects, key=lambda p: (proj_counts.get(p, 0), p))
+                if citable_projects
+                else (self.preparation.brief.projects[0].name if self.preparation.brief.projects else None)
             )
-            slot = PlanSlot(area=uncovered_area, focus=f"Probe {uncovered_area} on another module", project=unexplored_proj)
+            slot = PlanSlot(area=uncovered_area, focus=f"Probe {uncovered_area} on an untested module", project=unexplored_proj)
             self.slots.append(slot)
             slot_idx = len(self.slots) - 1
 
@@ -644,11 +669,20 @@ class InterviewSession:
                 self.pending_expected_points = tuple(generated.expected_points)
                 return suggestion
 
-        # Try any unused precomputed question from the prepared bank before deterministic fallback.
-        for pre_idx, (pre_sugg, pre_chunks, pre_points) in list(self.precomputed.items()):
+        # Try any unused precomputed question from the prepared bank before deterministic fallback (preferring slot.project).
+        ordered_pre = sorted(
+            list(self.precomputed.items()),
+            key=lambda item: (item[1][0].project != slot.project, item[0]),
+        )
+        for pre_idx, (pre_sugg, pre_chunks, pre_points) in ordered_pre:
             if pre_sugg.question and not self._is_duplicate_question(pre_sugg.question):
                 self.precomputed.pop(pre_idx)
+                used_prep_fb = pre_idx in self.precomputed_used_fallback
+                self.precomputed_used_fallback.discard(pre_idx)
                 self.questions_consumed_from_bank += 1
+                if used_prep_fb:
+                    self.fallback_count += 1
+                    self.fallback_reasons.append(f"suggest_turn_{self.questions_asked + 1}:prep_fallback")
                 self.pending_suggestion = pre_sugg
                 self.pending_slot_index = pre_idx
                 self.pending_chunks = pre_chunks
@@ -670,28 +704,74 @@ class InterviewSession:
             self.pending_suggestion = suggestion
             self.pending_slot_index = slot_idx
             self.pending_chunks = chunks
-            self.pending_expected_points = ()
+            self.pending_expected_points = tuple(fb.expected_points)
             return suggestion
 
-        # Pick an unexplored file/mechanism across all citable chunks for a varied non-redundant question.
-        alt_chunks = self._citable_chunks(repo, f"{slot.project or ''} {slot.area}", limit=5, prefer_unused=True)
-        alt_chunk = next((c for c in alt_chunks if (slot.project or "", c.citation.path) not in self.tested_mechanisms), None)
-        if alt_chunk is not None:
-            alt_loc = f"{alt_chunk.citation.path}:{alt_chunk.citation.start_line}-{alt_chunk.citation.end_line}"
-            alt_q = f"In {slot.project or 'this project'}, how does {alt_loc} handle errors or edge cases?"
-            alt_ev = [alt_chunk.citation]
-            pending_alt_chunks = [alt_chunk]
-        else:
-            alt_q = f"Which specific module or commit in {slot.project or 'this project'} best demonstrates your {slot.area} choices?"
-            alt_ev = list(evidence)
-            pending_alt_chunks = chunks
+        # Pick an unexplored file, chunk, symbol, or commit across citable projects, enforcing duplicate checks.
+        candidate_projects = [slot.project] + [
+            p.name for p in self.preparation.brief.projects if p.repo and p.name != slot.project
+        ]
+        alt_q: str | None = None
+        alt_ev: list[Evidence] = list(evidence)
+        pending_alt_chunks: list[CodeChunk] = chunks
+        alt_proj = slot.project
+        for cand_proj in candidate_projects:
+            cand_repo = self._repo_for_project(cand_proj)
+            prep_repo = self.preparation.repositories.get(cand_repo) if cand_repo else None
+            if prep_repo is None or prep_repo.repository.reference != "main":
+                continue
+            pool = sorted(
+                prep_repo.chunks,
+                key=lambda c: (
+                    (cand_proj or "", c.citation.path) in self.tested_mechanisms,
+                    c.id in self.used_chunk_ids,
+                    _is_test_path(c.citation.path),
+                    _is_trivial_chunk(c),
+                    _is_import_heavy(c),
+                    c.citation.path,
+                    c.citation.start_line,
+                ),
+            )
+            for alt_chunk in pool:
+                loc = f"{alt_chunk.citation.path}:{alt_chunk.citation.start_line}-{alt_chunk.citation.end_line}"
+                defs = [s.name for s in alt_chunk.symbols if s.kind != "import"][:2]
+                target_label = ", ".join(defs) if defs else alt_chunk.citation.path
+                templates = (
+                    f"In {cand_proj or 'this project'}, how does {target_label} in {loc} handle edge cases or failures?",
+                    f"In {cand_proj or 'this project'}, walk through the control flow inside {target_label} ({loc}).",
+                    f"In {cand_proj or 'this project'}, why did you design {target_label} in {loc} that way?",
+                )
+                chosen = next((t for t in templates if not self._is_duplicate_question(t)), None)
+                if chosen is not None:
+                    alt_q = chosen
+                    alt_ev = [alt_chunk.citation]
+                    pending_alt_chunks = [alt_chunk]
+                    alt_proj = cand_proj
+                    break
+            if alt_q is not None:
+                break
+            for commit in prep_repo.repository.commits:
+                if not commit.changes:
+                    continue
+                ch_path = commit.changes[0].path
+                c_q = f"In {cand_proj or 'this project'}, what change did you make in commit {commit.id[:10]} affecting {ch_path}?"
+                if not self._is_duplicate_question(c_q):
+                    from ..preparation.contracts import CommitRef
+                    alt_q = c_q
+                    alt_ev = [CommitRef(repo=cand_repo, commit=commit.id)] if cand_repo else list(evidence)
+                    alt_proj = cand_proj
+                    break
+            if alt_q is not None:
+                break
+        if alt_q is None:
+            alt_q = f"In {slot.project or 'this project'}, what concrete bug or failure mode shaped turn {self.questions_asked + 1}?"
         self.fallback_count += 1
         self.fallback_reasons.append(f"suggest_turn_{self.questions_asked + 1}:varied_mechanism_fallback")
         suggestion = Suggestion(
             question=alt_q,
             reason=f"Probe an untested mechanism for {slot.area} within remaining {self.remaining_budget}-question budget.",
             area=slot.area,
-            project=slot.project,
+            project=alt_proj,
             evidence=alt_ev,
         )
         self.pending_suggestion = suggestion
@@ -719,8 +799,9 @@ class InterviewSession:
                 repo = self._repo_for_project(slot.project)
                 query = " ".join(part for part in [slot.focus, slot.project or "", *slot.requirement_ids] if part)
                 chunks = self._citable_chunks(repo, query, limit=3, prefer_unused=True)
-                for ch in chunks:
-                    self.used_paths.add(ch.citation.path)
+                if chunks:
+                    # Only mark the primary anchor chunk path during precomputation to encourage cross-module spread.
+                    self.used_paths.add(chunks[0].citation.path)
                 evidence: list[Evidence] = [c.citation for c in chunks[:2]] or list(slot.evidence[:2])
                 project_brief = next((p for p in self.preparation.brief.projects if p.name == slot.project), None)
                 open_claims = tuple(c.claim for c in project_brief.claims if c.status == "unverifiable") if project_brief else ()
@@ -857,6 +938,25 @@ class InterviewSession:
         chunks = self._citable_chunks(repo, question, limit=3, prefer_unused=False)
         return best_area, best_project, matched_reqs, chunks
 
+    def _primary_question_chunks(
+        self,
+        question: str,
+        chunks: list[CodeChunk],
+        evidence: list[Evidence],
+    ) -> list[CodeChunk]:
+        if not chunks:
+            return []
+        ev_paths = {ev.path for ev in evidence if ev.type == "code"}
+        q_tokens = _semantic_tokens(question)
+        scored: list[tuple[bool, int, CodeChunk]] = []
+        for idx, ch in enumerate(chunks):
+            sym_toks = {t for s in ch.symbols if s.kind != "import" for t in tokens(s.name)}
+            path_toks = tokens(ch.citation.path)
+            overlap = len(q_tokens & (sym_toks | path_toks))
+            scored.append((ch.citation.path in ev_paths or idx == 0, overlap, ch))
+        scored.sort(key=lambda item: (-item[1], not item[0]))
+        return [scored[0][2]]
+
     def asked(self, question: str) -> dict:
         if self.awaiting_record:
             raise RuntimeError("Cannot call asked() again before record().")
@@ -906,7 +1006,7 @@ class InterviewSession:
         if project:
             self.covered_projects.add(project)
         self.covered_requirements.update(req_ids)
-        for chunk in chunks:
+        for chunk in self._primary_question_chunks(cleaned, chunks, evidence):
             self.used_chunk_ids.add(chunk.id)
             self.used_paths.add(chunk.citation.path)
             self.tested_mechanisms.add((project or "", chunk.citation.path))
@@ -1158,6 +1258,35 @@ class InterviewSession:
         area_turns = [t for t in self.turns if t.area == area]
         return self._level_from_claims(area_turns)
 
+    def _turn_supports_requirement(self, turn: TurnRecord, req) -> bool:
+        if not any(
+            c.get("status") == "verified"
+            and c.get("relevant_to_question", True)
+            and c.get("evidence_count", 0) > 0
+            for c in turn.claims
+        ):
+            return False
+        label = req.label.casefold()
+        vocab = set(tokens(label)) - GENERIC
+        for phrase, aliases in ALIASES.items():
+            if re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", label):
+                vocab.update(alias.casefold() for alias in aliases)
+        repo = self._repo_for_project(turn.project)
+        prep_repo = self.preparation.repositories.get(repo) if repo else None
+        repo_matched_req = prep_repo is not None and any(m.requirement.id == req.id for m in prep_repo.matches)
+        if req.id in turn.requirement_ids and repo_matched_req:
+            return True
+        if not vocab:
+            return req.id in turn.requirement_ids
+        ev_tokens = set(tokens(turn.question)) | set(tokens(turn.answer))
+        for ch in turn.retrieved_chunks[:2]:
+            ev_tokens.update(tokens(ch.keywords))
+        for c in turn.claims:
+            if c.get("status") == "verified":
+                ev_tokens.update(tokens(c.get("candidate_quote", "")))
+                ev_tokens.update(tokens(c.get("code_observation", "")))
+        return bool(vocab & ev_tokens) and (repo_matched_req or len(vocab & tokens(turn.answer + " " + turn.question)) >= 1)
+
     def report(self) -> Report:
         if self.awaiting_record:
             raise RuntimeError("Cannot call report() between asked() and record().")
@@ -1188,7 +1317,7 @@ class InterviewSession:
 
         job_fit: list[JobFitScore] = []
         for req in self.preparation.requirements:
-            req_turns = [t for t in self.turns if req.id in t.requirement_ids]
+            req_turns = [t for t in self.turns if self._turn_supports_requirement(t, req)]
             lvl, req_ev = self._level_from_claims(req_turns)
             job_fit.append(JobFitScore(requirement=req.label, level=lvl, evidence=req_ev))
 

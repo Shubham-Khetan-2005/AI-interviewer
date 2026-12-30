@@ -67,16 +67,20 @@ class Copilot:
         t_und = monotonic()
         overview_sources: dict[str, str] = {}
         understanding_failures: list[str] = []
+        understanding_diagnostics: dict[str, dict] = {}
         for proj in prepared.brief.projects:
             prep_repo = prepared.repositories.get(proj.repo) if proj.repo else None
-            remaining_und = max(2.0, min(20.0, shared_deadline - monotonic()))
+            remaining_und = max(2.0, min(30.0, shared_deadline - monotonic()))
             understanding = summarize_project_understanding(
                 proj,
                 prep_repo,
                 model=self.model if monotonic() < shared_deadline else None,
                 timeout_seconds=remaining_und,
+                max_tokens=512,
             )
             overview_sources[proj.name] = "llm" if understanding.used_llm else "deterministic"
+            if understanding.diagnostics:
+                understanding_diagnostics[proj.name] = dict(understanding.diagnostics)
             if understanding.failure_reason:
                 understanding_failures.append(f"understanding_{proj.name}:{understanding.failure_reason}")
             proj.overview = understanding.overview
@@ -98,6 +102,7 @@ class Copilot:
             answer_evaluator=self.answer_evaluator,
         )
         self.session.overview_sources = overview_sources
+        self.session.prep_diagnostics["understanding"] = understanding_diagnostics
         self.session.prep_llm_failures.extend(understanding_failures)
         if self.model is not None and self.precompute_slots > 0 and monotonic() < shared_deadline:
             t_pre = monotonic()

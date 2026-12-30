@@ -324,7 +324,7 @@ def test_project_understanding_and_compound_claim_decomposition(tmp_path):
     from interviewer.preparation.contracts import ProjectBrief
     from interviewer.preparation.engine import PreparedRepository
     from interviewer.preparation.understanding import (
-        ProjectUnderstandingSchema, UnderstandingBullet, summarize_project_understanding,
+        ProjectUnderstandingSchema, summarize_project_understanding,
     )
 
     parser = SourceParser(allow_python_fallback=True)
@@ -353,12 +353,12 @@ def test_project_understanding_and_compound_claim_decomposition(tmp_path):
         def generate(self, instruction, data, output, *, timeout=None):
             return ProjectUnderstandingSchema(
                 purpose="Handles billing requests using integer minor units.",
-                modules=[
-                    UnderstandingBullet(text="BillingHandler processes HTTP requests.", evidence_ids=["C1"]),
-                    UnderstandingBullet(text="Hallucinated Redis worker.", evidence_ids=["C99"]),
-                ],
-                workflows=[],
-                constraints=[],
+                workflow_summary="BillingHandler processes HTTP order requests using sqlite3.",
+                workflow_evidence_id="C1",
+                design_choice="Stores prices in integer minor units.",
+                design_evidence_id="C4",  # Non-existent chunk for 1-chunk repo must be dropped!
+                failure_handling="Writes an append-only audit log.",
+                failure_evidence_id="C1",
             )
 
     repo = make_repo(tmp_path, "billing", {"billing/server.py": app_code.decode()})
@@ -368,7 +368,7 @@ def test_project_understanding_and_compound_claim_decomposition(tmp_path):
     understanding = summarize_project_understanding(pb, prep_repo, model=MockUnderstandingModel())
     assert understanding.used_llm is True
     assert any("BillingHandler" in s.text for s in understanding.statements)
-    assert not any("Redis" in s.text for s in understanding.statements)
+    assert not any("integer minor units" in s.text for s in understanding.statements)
 
 
 def test_claim_checks_do_not_infer_type_from_name_or_functionality_from_imports_alone():

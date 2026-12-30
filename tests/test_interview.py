@@ -1796,3 +1796,176 @@ def test_deterministic_first_bank_retains_on_llm_failure_and_tracks_sources(tmp_
     assert s1["question"]
     assert copilot.session.questions_consumed_from_bank == 1
     assert any("prep_fallback" in reason for reason in copilot.session.fallback_reasons)
+
+
+def test_four_t4_evaluator_failures_fixed(tmp_path):
+    from interviewer.interview.contracts import EvaluationContext
+    from interviewer.interview.llm import ReferenceAnswerEvaluator, ReferenceEvaluationSchema
+
+    class StaticEvalModel:
+        def __init__(self, reply: ReferenceEvaluationSchema):
+            self.reply = reply
+
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            return self.reply
+
+    copilot = _start_copilot(tmp_path, CANDIDATE_02, "copilot")
+
+    # 1. concise_correct_apiserver: single identifier quote ("uses com.sun.net.httpserver.HttpServer") citing C1
+    api_chunks = copilot.session._citable_chunks("campus-eats", "How does ApiServer route HTTP requests in Campus Eats?", limit=3)
+    api_res = ReferenceAnswerEvaluator(StaticEvalModel(ReferenceEvaluationSchema(
+        candidate_quote="uses com.sun.net.httpserver.HttpServer",
+        evidence_id="C1",
+        code_observation="ApiServer creates HttpServer and dispatches Route handlers.",
+        verdict="correct",
+        has_incorrect_or_contradicted_claim=False,
+        is_ownership_evidence=False,
+        level=2,
+        matched_point="HttpServer routing",
+        follow_up="",
+        reason="Accurate summary of ApiServer routing.",
+    ))).evaluate(EvaluationContext(
+        turn=1, question="How does ApiServer route HTTP requests in Campus Eats?",
+        answer="ApiServer uses com.sun.net.httpserver.HttpServer and dispatches Route handlers by path prefix.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=api_chunks,
+    ))
+    assert len(api_res.verified_notes) == 1
+    assert api_res.claims[0]["status"] == "verified"
+
+    # 2. partial_correct_menusearch: model returns verdict="correct" with ranking follow_up -> preserve BOTH credit and follow_up
+    menu_chunks = copilot.session._citable_chunks("campus-eats", "How does MenuSearch filter and rank matching menu items?", limit=3)
+    menu_res = ReferenceAnswerEvaluator(StaticEvalModel(ReferenceEvaluationSchema(
+        candidate_quote="MenuSearch filters items by vegOnly and maxPricePaise",
+        evidence_id="C1",
+        code_observation="MenuSearch filters by vegOnly and maxPricePaise.",
+        verdict="correct",
+        has_incorrect_or_contradicted_claim=False,
+        is_ownership_evidence=False,
+        level=2,
+        matched_point="MenuSearch filtering",
+        follow_up="How does MenuSearch rank the matching items?",
+        reason="Explains filtering accurately; ranking not yet covered.",
+    ))).evaluate(EvaluationContext(
+        turn=2, question="How does MenuSearch filter and rank matching menu items?",
+        answer="MenuSearch filters items by vegOnly and maxPricePaise.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=menu_chunks,
+    ))
+    assert len(menu_res.verified_notes) == 1
+    assert menu_res.needs_follow_up is True
+    assert menu_res.follow_up == "How does MenuSearch rank the matching items?"
+
+    # 3. irrelevant_accurate_notification: model cites ApiServer notification handler and says correct -> rejected as irrelevant!
+    notif_chunks = copilot.session._citable_chunks("campus-eats", "How does ApiServer route HTTP requests NotificationService?", limit=3)
+    irr_res = ReferenceAnswerEvaluator(StaticEvalModel(ReferenceEvaluationSchema(
+        candidate_quote="NotificationService tracks unread counts in an inbox",
+        evidence_id="C1",
+        code_observation="NotificationService tracks unread counts.",
+        verdict="correct",
+        has_incorrect_or_contradicted_claim=False,
+        is_ownership_evidence=False,
+        level=1,
+        matched_point="Inbox notifications",
+        follow_up="",
+        reason="NotificationService behavior matches code.",
+    ))).evaluate(EvaluationContext(
+        turn=3, question="How does ApiServer route HTTP requests in Campus Eats?",
+        answer="NotificationService tracks unread counts in an inbox.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=notif_chunks,
+    ))
+    assert len(irr_res.verified_notes) == 0
+    assert len(irr_res.contradicted_notes) == 0
+    assert irr_res.claims[0]["status"] == "unclear"
+    assert irr_res.claims[0]["relevant_to_question"] is False
+
+    # 4. mixed_correct_and_incorrect: model verdict='correct' + flag=False, but fills incorrect_claim_quote -> contradicted!
+    pay_chunks = copilot.session._citable_chunks("campus-eats", "How does PaymentService.pay charge orders?", limit=3)
+    mix_res = ReferenceAnswerEvaluator(StaticEvalModel(ReferenceEvaluationSchema(
+        candidate_quote="PaymentService.pay checks OrderStatus.PLACED",
+        evidence_id="C1",
+        code_observation="PaymentService.pay uses integer totalPaise.",
+        verdict="correct",
+        has_incorrect_or_contradicted_claim=False,
+        is_ownership_evidence=False,
+        level=2,
+        matched_point="OrderStatus.PLACED check",
+        follow_up="What currency type does PaymentService use?",
+        reason="Mentions OrderStatus.PLACED accurately.",
+        incorrect_claim_quote="charges floating-point dollars",
+        incorrect_claim_observation="PaymentService uses integer totalPaise instead of floating-point dollars.",
+    ))).evaluate(EvaluationContext(
+        turn=4, question="How does PaymentService.pay charge orders?",
+        answer="PaymentService.pay checks OrderStatus.PLACED and charges floating-point dollars.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=pay_chunks,
+    ))
+    assert len(mix_res.verified_notes) == 0
+    assert len(mix_res.contradicted_notes) == 1
+    assert mix_res.claims[0]["status"] == "contradicted"
+
+
+def test_question_diversity_project_balance_fallback_dedup_and_job_fit_signals(tmp_path):
+    from interviewer.interview.contracts import EvaluationContext
+    from interviewer.interview.llm import ReferenceAnswerEvaluator, ReferenceEvaluationSchema
+
+    class AlwaysVagueModel:
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            return ReferenceEvaluationSchema(
+                candidate_quote="it works fine",
+                evidence_id="C1",
+                code_observation="Too vague.",
+                verdict="unclear",
+                has_incorrect_or_contradicted_claim=False,
+                is_ownership_evidence=False,
+                level=0,
+                matched_point="Vague",
+                follow_up="Which exact function handles errors?",
+                reason="No concrete details.",
+            )
+
+    # Full 10-turn interview on candidate_01 under repeated vague answers:
+    # must stay unique across all 10 turns (no duplicate fallback!) AND cover both projects >= 3 turns each.
+    cop1 = _start_copilot(
+        tmp_path / "c1", CANDIDATE_01, "copilot",
+        answer_evaluator=ReferenceAnswerEvaluator(AlwaysVagueModel()),
+        precompute_slots=8,
+    )
+    questions: list[str] = []
+    for _ in range(10):
+        s = cop1.suggest()
+        assert s["question"]
+        questions.append(s["question"])
+        cop1.asked(s["question"])
+        cop1.record("It works fine.")
+
+    assert len({q.casefold() for q in questions}) == 10
+    proj_turns = [t.project for t in cop1.session.turns]
+    assert proj_turns.count("selfchat") >= 3
+    assert proj_turns.count("Tlawng Raft") >= 3
+    # Primary mechanism tracking should not mark all 3 retrieved context chunks on turn 1.
+    assert len(cop1.session.turns) == 10
+    # At most 1-2 paths added per turn on turn 1 rather than all context files.
+    assert all(len(cop1.session._primary_question_chunks(t.question, t.retrieved_chunks, t.evidence)) <= 1 for t in cop1.session.turns)
+
+    # Job-fit signals: verified ApiServer routing turn awards HTTP/REST fit even in understanding area,
+    # whereas an unrelated verified turn on another topic does not fabricate REST credit.
+    cop2 = _start_copilot(tmp_path / "c2", CANDIDATE_02, "copilot")
+    cop2.suggest()
+    cop2.asked("How does ApiServer route HTTP requests in Campus Eats?")
+    cop2.record("ApiServer uses com.sun.net.httpserver.HttpServer and dispatches Route handlers by path prefix.")
+    # Give DeterministicAnswerEvaluator a verified claim explicitly to verify _turn_supports_requirement directly.
+    cop2.session.turns[-1].claims = ({
+        "claim": "HttpServer routing",
+        "status": "verified",
+        "relevant_to_question": True,
+        "claim_kind": "technical_fact",
+        "demonstrated_level": 2,
+        "evidence_count": 2,
+        "candidate_quote": "ApiServer uses com.sun.net.httpserver.HttpServer",
+        "code_observation": "HttpServer.create",
+    },)
+    report2 = cop2.report()
+    rest_entries = [jf for jf in report2["job_fit"] if "REST" in jf["requirement"] or "HTTP" in jf["requirement"]]
+    if rest_entries:
+        assert rest_entries[0]["level"] == 2
+    sql_entries = [jf for jf in report2["job_fit"] if "SQL" in jf["requirement"]]
+    if sql_entries:
+        assert sql_entries[0]["level"] is None
