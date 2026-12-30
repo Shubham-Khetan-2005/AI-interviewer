@@ -1900,6 +1900,35 @@ def test_four_t4_evaluator_failures_fixed(tmp_path):
     assert len(mix_res.verified_notes) == 0
     assert len(mix_res.contradicted_notes) == 1
     assert mix_res.claims[0]["status"] == "contradicted"
+    assert mix_res.claims[0]["candidate_quote"] == "charges floating-point dollars"
+    assert mix_res.claims[0]["claim"] == "charges floating-point dollars"
+    assert mix_res.claims[0]["code_observation"] == "PaymentService uses integer totalPaise instead of floating-point dollars."
+    assert "totalPaise" in mix_res.assessment
+    assert "charges floating-point dollars" in mix_res.contradicted_notes[0].text
+    assert "totalPaise" in mix_res.contradicted_notes[0].text
+    assert len(mix_res.contradicted_notes[0].evidence) >= 1
+
+    # Uncited mixed contradiction must downgrade to unclear rather than fabricating contradiction evidence.
+    uncited_mix = ReferenceAnswerEvaluator(StaticEvalModel(ReferenceEvaluationSchema(
+        candidate_quote="PaymentService.pay checks OrderStatus.PLACED",
+        evidence_id="NONE",
+        code_observation="No snippet cited.",
+        verdict="correct",
+        has_incorrect_or_contradicted_claim=False,
+        is_ownership_evidence=False,
+        level=2,
+        matched_point="OrderStatus.PLACED check",
+        follow_up="",
+        reason="Mentions OrderStatus.PLACED accurately.",
+        incorrect_claim_quote="charges floating-point dollars",
+        incorrect_claim_observation="PaymentService uses integer totalPaise instead of floating-point dollars.",
+    ))).evaluate(EvaluationContext(
+        turn=5, question="How does PaymentService.pay charge orders?",
+        answer="PaymentService.pay checks OrderStatus.PLACED and charges floating-point dollars.",
+        area="understanding", project="Campus Eats", repo="campus-eats", requirement_ids=[], code_chunks=pay_chunks,
+    ))
+    assert len(uncited_mix.contradicted_notes) == 0
+    assert uncited_mix.claims[0]["status"] == "unclear"
 
 
 def test_question_diversity_project_balance_fallback_dedup_and_job_fit_signals(tmp_path):
@@ -1969,3 +1998,45 @@ def test_question_diversity_project_balance_fallback_dedup_and_job_fit_signals(t
     sql_entries = [jf for jf in report2["job_fit"] if "SQL" in jf["requirement"]]
     if sql_entries:
         assert sql_entries[0]["level"] is None
+
+
+def test_submission_notebook_offline_bundle_and_consolidated_validator(tmp_path):
+    from bench.stage_artifacts import RELEASE
+    from bench.stage_offline_bundle import build_offline_bundle
+    from bench.validate_submission import validate_all
+
+    assert "b12500" in RELEASE
+
+    nb_path = Path(__file__).resolve().parent.parent / "notebooks" / "kaggle_submission.ipynb"
+    nb = json.loads(nb_path.read_text())
+    assert nb["nbformat"] == 4
+    code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    all_code = "\n".join(code_cells)
+    assert "git clone" not in all_code
+    assert "--no-index" in all_code
+    assert "from harness import run" in all_code
+    last_cell = code_cells[-1].strip()
+    assert last_cell.startswith("run(Copilot(")
+    for forbidden in ("candidate=", "script=", "mode="):
+        assert forbidden not in last_cell
+
+    bundle_meta_path = build_offline_bundle(
+        tmp_path / "bundle",
+        repo_root=Path(__file__).resolve().parent.parent,
+        skip_wheels=True,
+        skip_artifacts=True,
+    )
+    bundle_meta = json.loads(bundle_meta_path.read_text())
+    assert "b12500" in bundle_meta["llama_cpp_release"]
+    assert (tmp_path / "bundle" / "AI-interviewer" / "interviewer" / "copilot.py").is_file()
+
+    summary_path = validate_all(KIT, tmp_path / "val_out")
+    summary = json.loads(summary_path.read_text())
+    assert len(summary["candidates"]) == 6
+    for cand_id, modes in summary["candidates"].items():
+        for mode in ("copilot", "ai_only"):
+            assert modes[mode]["exit_code"] == 0, f"{cand_id} {mode} failed: {modes[mode]}"
+            assert modes[mode]["valid"] is True
+    assert summary["repro"]["exit_code"] == 0
+    assert summary["ranking"]["exit_code"] == 0
+    assert summary["ranking"]["valid"] is True

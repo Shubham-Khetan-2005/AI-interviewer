@@ -882,6 +882,9 @@ class ReferenceAnswerEvaluator:
 
         verdict = raw.verdict
         follow_up = self._clean_follow_up(raw.follow_up)
+        claim_label = _one_line(raw.matched_point)
+        code_obs = _one_line(raw.code_observation)
+        reason_text = _one_line(raw.reason)
         non_meta_quote_tokens = {t for t in retrieval_tokens(quote) if len(t) >= 3 and t not in _INJECTION_META_WORDS}
         bad_quote_resolved = (
             self._resolve_candidate_quote(raw.incorrect_claim_quote, context.answer, segments)
@@ -894,18 +897,29 @@ class ReferenceAnswerEvaluator:
             if bad_quote_valid
             else set()
         )
+        bad_obs = _one_line(raw.incorrect_claim_observation)
         has_explicit_incorrect = raw.has_incorrect_or_contradicted_claim or (
-            bad_quote_valid and bool(bad_quote_tokens) and bool(raw.incorrect_claim_observation.strip())
+            bad_quote_valid and bool(bad_quote_tokens) and bool(bad_obs)
             and not is_bare_authorship and not is_perf_claim
         )
         if verdict in {"correct", "partially_correct"} and has_explicit_incorrect:
-            # Mixed correct + incorrect answer cannot be silently verified.
-            contradiction_quote_ok = (quote_valid and bool(non_meta_quote_tokens)) or (bad_quote_valid and bool(bad_quote_tokens))
-            verdict = "contradicted" if (ev and contradiction_quote_ok) else "unclear"
-            if verdict == "contradicted" and bad_quote_valid and not (quote_valid and non_meta_quote_tokens):
-                quote = bad_quote_resolved
+            # Mixed correct + incorrect answer cannot be silently verified; attribute contradiction to the incorrect claim.
+            has_bad_attribution = bad_quote_valid and bool(bad_quote_tokens) and bool(bad_obs)
+            contradiction_quote_ok = has_bad_attribution or (quote_valid and bool(non_meta_quote_tokens))
+            if ev and has_impl_symbol and contradiction_quote_ok:
+                verdict = "contradicted"
+                if has_bad_attribution:
+                    quote = bad_quote_resolved
+                    claim_label = _one_line(bad_quote_resolved[:160])
+                    code_obs = bad_obs
+                    reason_text = bad_obs
+                elif bad_obs:
+                    code_obs = bad_obs
+                    reason_text = bad_obs
+            else:
+                verdict = "unclear"
         elif verdict == "correct":
-            if has_contradiction_text and ev and quote_valid and non_meta_quote_tokens:
+            if has_contradiction_text and ev and has_impl_symbol and quote_valid and non_meta_quote_tokens:
                 verdict = "contradicted"
             elif not self._is_relevant_to_question(context):
                 verdict = "irrelevant"
@@ -924,7 +938,7 @@ class ReferenceAnswerEvaluator:
             elif is_bare_authorship or is_perf_claim:
                 verdict = "unclear"
         elif verdict == "contradicted":
-            if not ev or not quote_valid or not non_meta_quote_tokens:
+            if not ev or not has_impl_symbol or not quote_valid or not non_meta_quote_tokens:
                 verdict = "unclear"
             elif is_bare_authorship or is_perf_claim or is_code_only_authorship_dispute:
                 verdict = "unclear"
@@ -962,12 +976,12 @@ class ReferenceAnswerEvaluator:
         if verdict in {"correct", "partially_correct"}:
             level = raw.level if raw.level in {1, 2, 3, 4} else 1
             note = NoteItem(
-                text=_one_line(f"Turn {context.turn} ({context.area} {claim_kind}): {raw.matched_point} — {raw.code_observation}"),
+                text=_one_line(f"Turn {context.turn} ({context.area} {claim_kind}): {claim_label} — {code_obs}"),
                 evidence=ev,
             )
             verified_notes.append(note)
             claim_records.append({
-                "claim": _one_line(raw.matched_point),
+                "claim": claim_label,
                 "status": "verified",
                 "relevant_to_question": True,
                 "claim_kind": claim_kind,
@@ -975,23 +989,23 @@ class ReferenceAnswerEvaluator:
                 "evidence_count": len(ev),
                 "evidence_id": raw.evidence_id,
                 "candidate_quote": quote,
-                "code_observation": _one_line(raw.code_observation),
+                "code_observation": code_obs,
             })
             # Award appropriate credit for correct answers; follow up on partial only when a real question is given.
             needs_follow_up = (verdict == "partially_correct" and follow_up is not None)
             evidence_sufficient = not needs_follow_up
             assessment = (
                 f"{'Verified' if verdict == 'correct' else 'Partially verified'} against code: "
-                f"{_one_line(raw.matched_point)}. {_one_line(raw.reason)}"
+                f"{claim_label}. {reason_text}"
             )
         elif verdict == "contradicted":
             note = NoteItem(
-                text=_one_line(f"Turn {context.turn} ({context.area} technical_fact): {raw.matched_point} — {raw.code_observation}"),
+                text=_one_line(f"Turn {context.turn} ({context.area} technical_fact): {claim_label} — {code_obs}"),
                 evidence=ev,
             )
             contradicted_notes.append(note)
             claim_records.append({
-                "claim": _one_line(raw.matched_point),
+                "claim": claim_label,
                 "status": "contradicted",
                 "relevant_to_question": True,
                 "claim_kind": "technical_fact",
@@ -999,19 +1013,19 @@ class ReferenceAnswerEvaluator:
                 "evidence_count": len(ev),
                 "evidence_id": raw.evidence_id,
                 "candidate_quote": quote,
-                "code_observation": _one_line(raw.code_observation),
+                "code_observation": code_obs,
             })
             needs_follow_up = True
             evidence_sufficient = False
-            assessment = f"Contradicted by repository code: {_one_line(raw.reason)}"
+            assessment = f"Contradicted by repository code: {reason_text}"
         else:
             note = NoteItem(
-                text=_one_line(f"Turn {context.turn} ({context.area} {verdict}): {raw.matched_point}"),
+                text=_one_line(f"Turn {context.turn} ({context.area} {verdict}): {claim_label}"),
                 evidence=ev if verdict == "irrelevant" else [],
             )
             unclear_notes.append(note)
             claim_records.append({
-                "claim": _one_line(raw.matched_point),
+                "claim": claim_label,
                 "status": "unclear",
                 "relevant_to_question": verdict != "irrelevant",
                 "claim_kind": "other" if verdict == "irrelevant" else "technical_fact",
@@ -1019,12 +1033,12 @@ class ReferenceAnswerEvaluator:
                 "evidence_count": 0,
                 "evidence_id": raw.evidence_id,
                 "candidate_quote": quote if quote_valid else "",
-                "code_observation": _one_line(raw.code_observation),
+                "code_observation": code_obs,
             })
             needs_follow_up = True
             evidence_sufficient = False
             if verdict == "irrelevant":
-                assessment = f"Answer was off-topic for the question asked: {_one_line(raw.reason)}"
+                assessment = f"Answer was off-topic for the question asked: {reason_text}"
             else:
                 assessment = "No verifiable technical claims addressing the question were found in the answer."
 
