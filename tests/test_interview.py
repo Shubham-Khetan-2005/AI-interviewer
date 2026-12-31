@@ -2015,6 +2015,8 @@ def test_submission_notebook_offline_bundle_and_consolidated_validator(tmp_path)
     assert "git clone" not in all_code
     assert "--no-index" in all_code
     assert "from harness import run" in all_code
+    assert "CUDA_VISIBLE_DEVICES" in all_code
+    assert "T4" in all_code
     last_cell = code_cells[-1].strip()
     assert last_cell.startswith("run(Copilot(")
     for forbidden in ("candidate=", "script=", "mode="):
@@ -2040,3 +2042,87 @@ def test_submission_notebook_offline_bundle_and_consolidated_validator(tmp_path)
     assert summary["repro"]["exit_code"] == 0
     assert summary["ranking"]["exit_code"] == 0
     assert summary["ranking"]["valid"] is True
+
+
+def test_placeholder_and_uncertainty_answers_never_produce_contradictions_or_not_author(tmp_path):
+    from interviewer.interview.llm import ReferenceAnswerEvaluator, ReferenceEvaluationSchema
+    from interviewer.preparation.understanding import summarize_project_understanding
+
+    class PlaceholderContradictionModel:
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            return ReferenceEvaluationSchema(
+                candidate_quote="Placeholder answer 1. Replace this with what the candidate said.",
+                evidence_id="C1",
+                code_observation="Code uses Store append-only JSONL.",
+                verdict="contradicted",
+                has_incorrect_or_contradicted_claim=False,
+                is_ownership_evidence=False,
+                level=0,
+                matched_point="Placeholder contradicts code",
+                follow_up="",
+                reason="Placeholder does not match implementation.",
+            )
+
+    copilot = _start_copilot(
+        tmp_path / "ph",
+        CANDIDATE_01,
+        "copilot",
+        answer_evaluator=ReferenceAnswerEvaluator(PlaceholderContradictionModel()),
+        precompute_slots=0,
+    )
+    for ans in (
+        "Placeholder answer 1. Replace this with what the candidate said.",
+        "I don't recall the exact details without looking at the code.",
+    ):
+        s = copilot.suggest()
+        copilot.asked(s["question"])
+        fb = copilot.record(ans)
+        assert "Contradicted" not in fb["assessment"]
+
+    notes = copilot.notes()
+    assert len(notes["contradicted"]) == 0
+    report = copilot.report()
+    assert report["verdict"] == "Inconclusive"
+    assert report["verdict"] != "Not Author"
+
+    # Genuine technical contradiction (e.g. claiming SQLite on selfchat JSONL store) still produces contradicted!
+    class GenuineContradictionModel:
+        def generate(self, instruction: str, data: str, output: type, *, timeout: float | None = None):
+            return ReferenceEvaluationSchema(
+                candidate_quote="It uses SQLite tables for persistence",
+                evidence_id="C1",
+                code_observation="Store uses append-only JSONL files, not SQLite.",
+                verdict="contradicted",
+                has_incorrect_or_contradicted_claim=True,
+                is_ownership_evidence=False,
+                level=0,
+                matched_point="SQLite persistence",
+                follow_up="How does Store actually persist notes?",
+                reason="Contradicts JSONL storage.",
+            )
+
+    cop_gen = _start_copilot(
+        tmp_path / "gen",
+        CANDIDATE_01,
+        "copilot",
+        answer_evaluator=ReferenceAnswerEvaluator(GenuineContradictionModel()),
+        precompute_slots=0,
+    )
+    s_gen = cop_gen.suggest()
+    cop_gen.asked(s_gen["question"])
+    cop_gen.record("It uses SQLite tables for persistence.")
+    assert len(cop_gen.notes()["contradicted"]) == 1
+
+    # Verify project understanding prompt is deterministic across repeated calls (repro requirement).
+    seen_prompts: list[str] = []
+
+    class CapturePromptModel:
+        def generate(self, instruction, data, output, *, timeout=None):
+            seen_prompts.append(data)
+            raise RuntimeError("capture")
+
+    proj = copilot.preparation.brief.projects[0]
+    prep_repo = copilot.preparation.repositories[proj.repo]
+    summarize_project_understanding(proj, prep_repo, model=CapturePromptModel())
+    summarize_project_understanding(proj, prep_repo, model=CapturePromptModel())
+    assert len(seen_prompts) == 2 and seen_prompts[0] == seen_prompts[1]

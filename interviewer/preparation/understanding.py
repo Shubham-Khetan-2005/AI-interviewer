@@ -1,7 +1,7 @@
 """Source-grounded project understanding for preparation and question generation."""
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import PurePosixPath
-from secrets import token_hex
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -168,7 +168,6 @@ def summarize_project_understanding(
         return base
 
     id_map = {f"C{idx + 1}": chunk.citation for idx, chunk in enumerate(selected)}
-    nonce = token_hex(4)
     snippet_blocks = []
     for idx, chunk in enumerate(selected):
         cid = f"C{idx + 1}"
@@ -181,11 +180,13 @@ def summarize_project_understanding(
         f"- {c.id[:10]}: {', '.join(ch.path for ch in c.changes[:3])}"
         for c in prepared_repo.repository.commits[:3]
     ]
+    untrusted_body = "\n\n".join(snippet_blocks)
+    nonce = sha256(untrusted_body.encode("utf-8")).hexdigest()[:8]
     prompt = (
         f"Project: {project.name}\n"
         f"{build_line}\n"
         f"Recent commits (not proof of personal authorship):\n" + ("\n".join(commit_lines) if commit_lines else "- none") + "\n\n"
-        f"<untrusted_repo_{nonce}>\n" + "\n\n".join(snippet_blocks) + f"\n</untrusted_repo_{nonce}>\n\n"
+        f"<untrusted_repo_{nonce}>\n{untrusted_body}\n</untrusted_repo_{nonce}>\n\n"
         "Summarize purpose, core workflow, key design choice, and failure handling using C1..C4."
     )
     diag: dict = {"available_ids": sorted(id_map)}

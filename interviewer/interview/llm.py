@@ -86,6 +86,22 @@ _BARE_AUTHORSHIP_MARKERS = (
 _PERF_CLAIM_MARKERS = (
     "requests per second", "req/s", "rps", "qps", "transactions per second", "tps",
 )
+_NON_FACTUAL_MARKERS = (
+    "placeholder answer", "replace this with", "what the candidate said",
+    "i don't know", "i do not know", "i don't recall", "i do not recall",
+    "don't remember", "do not remember", "not sure", "no idea", "unsure",
+    "cannot recall", "can't recall", "no comment",
+)
+_TECH_CLAIM_HINT_RE = re.compile(
+    r"(?:[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*|[a-z0-9]+_[a-z0-9_]+"
+    r"|\b(?:sql|sqlite|postgres|postgresql|mongo|mongodb|redis|mysql|dynamodb|"
+    r"json|jsonl|csv|xml|yaml|http|https|rest|grpc|graphql|tcp|udp|"
+    r"float|floating|double|int|integer|decimal|boolean|string|"
+    r"dollar|dollars|cent|cents|paise|rupee|rupees|currency|"
+    r"cache|queue|kafka|docker|mutex|lock|thread|async|sync|"
+    r"hash|heap|tree|graph|table|index|disk|memory|file|oauth|jwt|sha\d*)\b)",
+    re.IGNORECASE,
+)
 
 
 def _has_marker(text: str, markers: tuple[str, ...]) -> bool:
@@ -121,10 +137,10 @@ REFERENCE_EVAL_INSTRUCTION = (
     "Set `evidence_id` to the implementation snippet ('C1'..'C5' or 'NONE', preferring method/class bodies over imports). "
     "Set `verdict`: 'correct' (accurate and complete, no contradictions), 'partially_correct' (accurate on part of "
     "the question but misses an asked aspect), 'contradicted' (explicit factual conflict with code_snippets), "
-    "'irrelevant' (off-topic or describes another module), or 'unclear' (vague, filler, pure instructions, "
-    "unmeasured performance, or bare authorship assertion). "
-    "NEVER use verdict='contradicted' for off-topic answers, omitted details, bare authorship assertions, "
-    "unmeasured performance claims, or multiple files existing in a repository. "
+    "'irrelevant' (off-topic or describes another module), or 'unclear' (vague, filler, placeholder text, "
+    "'I don't know'/uncertainty, pure instructions, unmeasured performance, or bare authorship assertion). "
+    "NEVER use verdict='contradicted' for placeholder text, filler, uncertainty, answers with no technical claim, "
+    "off-topic answers, omitted details, bare authorship assertions, unmeasured performance claims, or multiple files existing in a repository. "
     "Set `is_ownership_evidence` true ONLY when candidate explains a specific implementation choice or bug fix they personally wrote. "
     "Set `level` 1 (What), 2 (How), 3 (Why), or 4 (Extend) for correct/partially_correct, else 0. "
     "Set `follow_up` to one concise question ending in '?' if needed, else ''."
@@ -729,6 +745,23 @@ class ReferenceAnswerEvaluator:
                 return True
         return False
 
+    def _has_substantive_technical_claim(self, quote: str, context: EvaluationContext) -> bool:
+        q_lower = _one_line(quote).casefold()
+        a_lower = _one_line(context.answer).casefold()
+        if any(m in q_lower or m in a_lower for m in _NON_FACTUAL_MARKERS):
+            if not self._has_technical_overlap(quote, context):
+                return False
+        if _TECH_CLAIM_HINT_RE.search(quote):
+            return True
+        q_toks = {t for t in retrieval_tokens(quote) if len(t) >= 3 and t not in _INJECTION_META_WORDS}
+        ref_toks = {t for t in retrieval_tokens(context.question) if len(t) >= 3} - _QUESTION_GENERIC_WORDS
+        for pt in context.expected_points:
+            ref_toks.update(t for t in retrieval_tokens(pt) if len(t) >= 3)
+        for ch in context.code_chunks[:5]:
+            ref_toks.update(retrieval_tokens(ch.keywords))
+            ref_toks.update(retrieval_tokens(ch.text))
+        return bool(q_toks & ref_toks)
+
     def _is_relevant_to_question(self, context: EvaluationContext) -> bool:
         proj_tokens = retrieval_tokens(context.project or "")
         q_topic = {t for t in retrieval_tokens(context.question) if len(t) >= 3} - _QUESTION_GENERIC_WORDS - proj_tokens
@@ -938,7 +971,13 @@ class ReferenceAnswerEvaluator:
             elif is_bare_authorship or is_perf_claim:
                 verdict = "unclear"
         elif verdict == "contradicted":
-            if not ev or not has_impl_symbol or not quote_valid or not non_meta_quote_tokens:
+            if (
+                not ev
+                or not has_impl_symbol
+                or not quote_valid
+                or not non_meta_quote_tokens
+                or not self._has_substantive_technical_claim(quote, context)
+            ):
                 verdict = "unclear"
             elif is_bare_authorship or is_perf_claim or is_code_only_authorship_dispute:
                 verdict = "unclear"
