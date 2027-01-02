@@ -4,8 +4,8 @@ Offline, evidence-based AI technical interviewer using Python, Tree-sitter, BM25
 
 ## Submission Links
 
-- **Kaggle Submission Notebook:** `<KAGGLE_SUBMISSION_NOTEBOOK_URL>` (repository copy: [`notebooks/kaggle_submission.ipynb`](notebooks/kaggle_submission.ipynb))
-- **Kaggle Offline Artifacts Bundle:** `<KAGGLE_OFFLINE_BUNDLE_URL>`
+- **Final submission notebook:** [`notebooks/kaggle_submission.ipynb`](notebooks/kaggle_submission.ipynb)
+- **Kaggle offline artifacts bundle:** [AI-Interviewer-Offline-Setup](https://www.kaggle.com/code/shubhamkhetan2005/ai-interviewer-offline-setup) — attach the saved Version 1 notebook output as an input alongside the official starter kit.
 
 ## Setup and Pinned Dependencies
 
@@ -23,8 +23,10 @@ Offline, evidence-based AI technical interviewer using Python, Tree-sitter, BM25
 For internet-disabled Kaggle T4 judging, build a self-contained offline bundle containing the tracked source tree (`AI-interviewer/`), pinned Linux `x86_64` wheels (`wheels/`), `llama.cpp` `b12500` CUDA runtime + shared libraries, and `Qwen3-8B-Q4_K_M.gguf` (`artifacts/`):
 
 ```bash
-python -m bench.stage_offline_bundle offline-bundle --backend cuda --python-version 3.11 --platform manylinux_2_17_x86_64
+python -m bench.stage_offline_bundle offline-bundle --backend cuda --python-version 3.13 --platform ""
 ```
+
+The staging command above was used on Kaggle's Linux x86_64 Python 3.13 environment with internet enabled. For another environment, stage wheels for its actual Python version. For judging, import the repository submission notebook, attach the saved artifact output and the authorized starter kit, select a T4 GPU and disable internet.
 
 During offline Kaggle execution, [`notebooks/kaggle_submission.ipynb`](notebooks/kaggle_submission.ipynb):
 1. Locates the attached starter kit and `offline-bundle` datasets under `/kaggle/input` (no `git clone` or downloads).
